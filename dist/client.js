@@ -10724,6 +10724,26 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       });
       return this.inflight.set(key, promise), this.revision.emit(), promise;
     }
+    /**
+     * Cache bytes that do not come from `workspaceFiles` (for example a Session
+     * image attachment read through `session.readAttachment`). The loader is
+     * shared with an in-flight request; the bytes still go through the same
+     * IndexedDB store, size cap and LRU eviction as workspace files.
+     */
+    async ensureBytes(hostKey, sessionId, path, loader, signal) {
+      let key = fileKey(hostKey, sessionId, path), memory = this.memory.get(key);
+      if (memory !== void 0) return memory;
+      let stored = await this.load(hostKey, sessionId, path);
+      if (stored !== void 0) return stored;
+      let existing = this.inflight.get(key);
+      if (existing !== void 0) return existing;
+      let controller = new AbortController(), abort = () => controller.abort(signal?.reason);
+      signal?.aborted === !0 ? abort() : signal?.addEventListener("abort", abort, { once: !0 });
+      let promise = this.fetchBytes(hostKey, sessionId, path, loader, controller.signal).finally(() => {
+        signal?.removeEventListener("abort", abort), this.inflight.delete(key), this.revision.emit();
+      });
+      return this.inflight.set(key, promise), this.revision.emit(), promise;
+    }
     /** Remove a cached copy (the UI does not expose this yet, tests use it). */
     async forget(hostKey, sessionId, path) {
       let key = fileKey(hostKey, sessionId, path);
@@ -10780,6 +10800,25 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       let db = await this.database();
       return await liteIdbPut(db, STORE, fileKey(hostKey, sessionId, path), file), file;
     }
+    async fetchBytes(hostKey, sessionId, path, loader, signal) {
+      let value = await loader(signal);
+      if (signal.aborted) throw new DOMException("The image read was cancelled.", "AbortError");
+      let buffer = toArrayBuffer(value.data);
+      if (buffer === void 0) throw new Error2("The Host returned no bytes.");
+      if (buffer.byteLength > MAX_FILE_BYTES) throw new Error2("The file exceeds the 32 MiB local cache limit.");
+      let file = {
+        sessionId,
+        path,
+        version: typeof value.version == "number" ? value.version : 0,
+        bytes: buffer.byteLength,
+        contentType: value.contentType ?? contentTypeOf(path),
+        data: buffer,
+        fetchedAt: Date.now()
+      };
+      this.memory.set(fileKey(hostKey, sessionId, path), file), this.revision.emit(), await this.evict();
+      let db = await this.database();
+      return await liteIdbPut(db, STORE, fileKey(hostKey, sessionId, path), file), file;
+    }
     async evict() {
       if (this.evicted || this.memory.size <= MAX_FILES) return;
       this.evicted = !0;
@@ -10809,17 +10848,42 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
 
   // source/packages/plugin/src/client/lite/chat.ts
   init_page_globals();
+
+  // source/packages/plugin/src/message-file-attachment.ts
+  init_page_globals();
+  var PREFIX = ".dsh-remote-message-file/", attachmentIdPattern = /^sha256:[a-f0-9]{64}$/;
   function record(value) {
+    return typeof value == "object" && value !== null ? value : void 0;
+  }
+  function messageFileAttachment(block) {
+    let value = record(block), ref = value?.type === "file" ? record(value.attachment) : void 0;
+    if (!(typeof ref?.attachmentId != "string" || !attachmentIdPattern.test(ref.attachmentId) || typeof ref.name != "string" || ref.name.length === 0 || ref.name.length > 255 || ref.name === "." || ref.name === ".." || /[\\/\x00-\x1f]/u.test(ref.name) || typeof ref.bytes != "number" || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0))
+      return { attachmentId: ref.attachmentId, name: ref.name, bytes: ref.bytes };
+  }
+  function messageFilePath(ref) {
+    return `${PREFIX}${ref.attachmentId}/${ref.name}`;
+  }
+
+  // source/packages/plugin/src/client/lite/chat.ts
+  function record2(value) {
     return typeof value == "object" && value !== null ? value : void 0;
   }
   function textOf(value) {
     return typeof value == "string" ? value : "";
   }
-  function contentText(content) {
-    if (!Array.isArray(content)) return "";
-    let parts = [];
+  function unique(items, key) {
+    let seen = /* @__PURE__ */ new Set(), result = [];
+    for (let item of items) {
+      let id = key(item);
+      seen.has(id) || (seen.add(id), result.push(item));
+    }
+    return result;
+  }
+  function contentAssets(content) {
+    let parts = [], files = [], images = [];
+    if (!Array.isArray(content)) return { text: "", files, images };
     for (let block of content) {
-      let item = record(block);
+      let item = record2(block);
       if (item === void 0) continue;
       let type = textOf(item.type);
       if (type === "text") {
@@ -10828,69 +10892,120 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         continue;
       }
       if (type === "image") {
-        parts.push("[\u56FE\u7247]");
+        let attachment = item.attachment;
+        images.push({ attachment, alt: textOf(item.alt) || textOf(item.name) || "image" }), parts.push("[\u56FE\u7247]");
         continue;
       }
       if (type === "file") {
-        let attachment = record(item.attachment), name = textOf(attachment?.name) || textOf(item.name);
+        let attachment = record2(item.attachment), name = textOf(attachment?.name) || textOf(item.name) || "file", attachmentId = textOf(attachment?.attachmentId);
+        if (attachmentId !== "") {
+          let path = messageFilePath({ attachmentId, name, bytes: 0 });
+          files.push({ name, path });
+        }
         parts.push(name === "" ? "[\u6587\u4EF6]" : `[\u6587\u4EF6: ${name}]`);
         continue;
       }
       type !== "" && parts.push(`[${type}]`);
     }
-    return parts.join(`
-`).trim();
+    return { text: parts.join(`
+`).trim(), files: unique(files, (file) => file.path), images };
+  }
+  function imageKey(image) {
+    if (image.src !== void 0) return image.src;
+    let attachment = record2(image.attachment);
+    return textOf(attachment?.attachmentId) || String(image.attachment);
+  }
+  function markdownImages(text) {
+    let images = [], pattern = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, match;
+    for (; (match = pattern.exec(text)) !== null; ) {
+      let src = match[2];
+      src === void 0 || src === "" || images.push({ src, alt: match[1] ?? "", inline: !0 });
+    }
+    return images;
+  }
+  function toolFiles(root) {
+    let call = record2(root.call), argsRaw = textOf(call?.argsRaw) || textOf(root.argsRaw);
+    if (argsRaw === "") return [];
+    let args;
+    try {
+      args = JSON.parse(argsRaw);
+    } catch {
+      return [];
+    }
+    let files = [], visit = (value, key, depth) => {
+      if (depth > 5 || files.length >= 8) return;
+      if (typeof value == "string") {
+        if (!/^(?:\/|[A-Za-z]:[\\/]|\.\.?\/)/.test(value) || value.length > 2048 || !/(?:path|file|target|source|output|input|document|image|artifact)/i.test(key)) return;
+        files.push({ name: value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1), path: value });
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (let entry of value) visit(entry, key, depth + 1);
+        return;
+      }
+      let item = record2(value);
+      if (item !== void 0)
+        for (let [childKey, child] of Object.entries(item)) visit(child, childKey, depth + 1);
+    };
+    return visit(args, "args", 0), unique(files, (file) => file.path);
   }
   function toolMessage(node, data) {
-    let root = record(data.root);
+    let root = record2(data.root);
     if (root === void 0) return;
-    let name = textOf(root.name) || textOf(root.toolName) || "\u5DE5\u5177", result = contentText(root.content), args = textOf(root.argsRaw), running = textOf(root.kind) !== "tool-result", title = running ? `\u5DE5\u5177 \xB7 ${name}\uFF08\u8FD0\u884C\u4E2D\uFF09` : `\u5DE5\u5177 \xB7 ${name}`, body = result !== "" ? result : args !== "" ? args : running ? "\u6B63\u5728\u6267\u884C\u2026" : "\u5DF2\u5B8C\u6210";
+    let name = textOf(root.name) || textOf(root.toolName) || "\u5DE5\u5177", result = contentAssets(root.content), args = textOf(root.argsRaw), running = textOf(root.kind) !== "tool-result", title = running ? `\u5DE5\u5177 \xB7 ${name}\uFF08\u8FD0\u884C\u4E2D\uFF09` : `\u5DE5\u5177 \xB7 ${name}`, body = result.text !== "" ? result.text : args !== "" ? args : running ? "\u6B63\u5728\u6267\u884C\u2026" : "\u5DF2\u5B8C\u6210", files = unique([...result.files, ...toolFiles(root)], (file) => file.path);
     return {
       key: textOf(node.key) || `tool:${name}`,
       role: "tool",
       text: `${title}
 ${body}`,
+      ...files.length === 0 ? {} : { files },
+      ...result.images.length === 0 ? {} : { images: result.images },
       ...typeof root.time == "number" ? { time: root.time } : {},
-      ...typeof root.isError == "boolean" && root.isError ? { status: "error" } : {}
+      ...root.isError === !0 ? { status: "error" } : {}
     };
   }
   function extractChatMessages(snapshot) {
-    let chat = record(snapshot);
+    let chat = record2(snapshot);
     if (chat === void 0 || !Array.isArray(chat.order) || chat.nodes?.get === void 0) return [];
     let messages = [];
     for (let rawKey of chat.order) {
       if (typeof rawKey != "string") continue;
       let rawNode = chat.nodes.get(rawKey);
       if (rawNode === void 0) continue;
-      let node = record(rawNode);
+      let node = record2(rawNode);
       if (node === void 0 || node.visibility === "hidden") continue;
-      let kind = textOf(node.kind), data = record(node.data);
+      let kind = textOf(node.kind), data = record2(node.data);
       if (data === void 0) continue;
       let key = textOf(node.key) || rawKey, time = typeof data.time == "number" ? data.time : void 0;
       switch (kind) {
         case "user":
         case "steering": {
-          let text = contentText(data.content);
-          if (text === "") continue;
+          let content = contentAssets(data.content);
+          if (content.text === "" && content.files.length === 0 && content.images.length === 0) continue;
           messages.push({
             key,
             role: "user",
-            text,
+            text: content.text,
             ...time === void 0 ? {} : { time },
+            ...content.files.length === 0 ? {} : { files: content.files },
+            ...content.images.length === 0 ? {} : { images: content.images },
             ...kind === "steering" ? { steering: !0 } : {}
           });
           break;
         }
         case "assistant-step": {
-          let blocks = Array.isArray(data.blocks) ? data.blocks : [], textParts = [], reasoningParts = [];
+          let blocks = Array.isArray(data.blocks) ? data.blocks : [], textParts = [], reasoningParts = [], files = [], images = [];
           for (let block of blocks) {
-            let item = record(block);
-            item?.kind === "text" ? textParts.push(textOf(item.text)) : item?.kind === "reasoning" && reasoningParts.push(textOf(item.text));
+            let item = record2(block);
+            if (item?.kind === "text") {
+              let text2 = textOf(item.text);
+              text2 !== "" && (textParts.push(text2), images.push(...markdownImages(text2)));
+            } else item?.kind === "reasoning" ? reasoningParts.push(textOf(item.text)) : item?.kind === "image" && images.push({ attachment: item.attachment, alt: "image" });
           }
           let text = textParts.join(`
 `).trim(), reasoning = reasoningParts.join(`
 `).trim();
-          if (text === "" && reasoning === "") continue;
+          if (text === "" && reasoning === "" && files.length === 0 && images.length === 0) continue;
           messages.push({
             key,
             role: "assistant",
@@ -10898,7 +11013,9 @@ ${body}`,
             ...reasoning === "" ? {} : { reasoning },
             ...time === void 0 ? {} : { time },
             ...textOf(data.status) === "" ? {} : { status: textOf(data.status) },
-            ...data.interrupted === !0 ? { interrupted: !0 } : {}
+            ...data.interrupted === !0 ? { interrupted: !0 } : {},
+            ...files.length === 0 ? {} : { files },
+            ...images.length === 0 ? {} : { images: unique(images, imageKey) }
           });
           break;
         }
@@ -10923,25 +11040,12 @@ ${body}`,
     return messages;
   }
   function resultErrorMessage(result) {
-    let value = record(result);
-    if (value === void 0 || value.ok !== !1) return;
-    let error = record(value.error);
+    let value = record2(result);
+    if (value === void 0) return;
+    if (value.kind === "error") return textOf(value.text) || "\u8BF7\u6C42\u5931\u8D25";
+    if (value.ok !== !1) return;
+    let error = record2(value.error);
     return textOf(error?.message) || textOf(value.message) || "\u8BF7\u6C42\u5931\u8D25";
-  }
-
-  // source/packages/plugin/src/message-file-attachment.ts
-  init_page_globals();
-  var PREFIX = ".dsh-remote-message-file/", attachmentIdPattern = /^sha256:[a-f0-9]{64}$/;
-  function record2(value) {
-    return typeof value == "object" && value !== null ? value : void 0;
-  }
-  function messageFileAttachment(block) {
-    let value = record2(block), ref = value?.type === "file" ? record2(value.attachment) : void 0;
-    if (!(typeof ref?.attachmentId != "string" || !attachmentIdPattern.test(ref.attachmentId) || typeof ref.name != "string" || ref.name.length === 0 || ref.name.length > 255 || ref.name === "." || ref.name === ".." || /[\\/\x00-\x1f]/u.test(ref.name) || typeof ref.bytes != "number" || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0))
-      return { attachmentId: ref.attachmentId, name: ref.name, bytes: ref.bytes };
-  }
-  function messageFilePath(ref) {
-    return `${PREFIX}${ref.attachmentId}/${ref.name}`;
   }
 
   // source/packages/plugin/src/client/lite/runtime.ts
@@ -10988,6 +11092,9 @@ ${body}`,
     chatUnsubscribe;
     chatSessionUnsubscribe;
     chatPendingSequence = 0;
+    chatDrafts = /* @__PURE__ */ new Map();
+    uploadTimer;
+    imageUrls = /* @__PURE__ */ new Map();
     state;
     sessionsByHost = /* @__PURE__ */ new Map();
     workspacesByHost = /* @__PURE__ */ new Map();
@@ -11200,6 +11307,7 @@ ${body}`,
         loading: !0,
         messages: [],
         pending: [],
+        attachments: [],
         running: !1,
         blank: !1,
         hasMore: !1,
@@ -11257,7 +11365,7 @@ ${body}`,
     syncChat() {
       let reference = this.chatRef, current = this.state.chat;
       if (reference === void 0 || current === void 0 || this.disposed) return;
-      let session = reference.binding.session.getSnapshot(), snapshot = this.chatTarget?.getSnapshot(), messages = extractChatMessages(snapshot), pending = current.pending.filter((item) => !messages.some((message) => message.role === "user" && message.text.trim() === item.text.trim() && (message.time === void 0 || message.time >= item.time - 5e3))), openError = session.openError?.message;
+      let session = reference.binding.session.getSnapshot(), snapshot = this.chatTarget?.getSnapshot(), messages = extractChatMessages(snapshot), pending = current.pending.filter((item) => !messages.some((message) => message.role === "user" && (message.text.trim() === item.text.trim() || message.text.includes(item.text)) && (message.time === void 0 || message.time >= item.time - 5e3))), openError = session.openError?.message;
       this.patch({
         chat: {
           ...current,
@@ -11272,24 +11380,144 @@ ${body}`,
         }
       });
     }
-    /** Send plain text to the open Session. The bubble paints before the Host answers. */
+    /** A visible image asks for its bytes at the head of the idle queue. */
+    prioritizeImage(sessionId, image) {
+      let hostKey = this.state.hostKey;
+      if (image.src !== void 0 && /^(?:https?:|data:|blob:)/i.test(image.src)) return;
+      if (image.src !== void 0) {
+        let parsed = imagePathOf(image.src, sessionId);
+        if (parsed === void 0 || this.files.peek(hostKey, parsed.sessionId, parsed.path) !== void 0) return;
+        this.enqueueFile(hostKey, parsed.sessionId, parsed.path, 0);
+        return;
+      }
+      let attachment = isRecord2(image.attachment) ? image.attachment : void 0, attachmentId = textValue(attachment?.attachmentId);
+      if (attachmentId === "") return;
+      let path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`;
+      if (this.files.peek(hostKey, sessionId, path) !== void 0) return;
+      let id = `image-attachment:${hostKey}:${sessionId}:${attachmentId}`;
+      this.scheduler.has(id) || this.scheduler.enqueue({
+        id,
+        priority: 0,
+        label: `image ${attachmentId.slice(0, 12)}`,
+        run: (signal) => this.files.ensureBytes(
+          hostKey,
+          sessionId,
+          path,
+          async () => this.readAttachmentBytes(sessionId, image.attachment),
+          signal
+        )
+      });
+    }
+    /** Add browser files to the open Session through the official upload facade. */
+    attachFiles(files) {
+      let current = this.state.chat, reference = this.chatRef, conversation = this.deps.getConversation?.();
+      if (!(current === void 0 || reference === void 0 || files.length === 0)) {
+        if (conversation?.createDrafts === void 0) {
+          this.toast(this.text("attachUnavailable"), "error");
+          return;
+        }
+        try {
+          let drafts = conversation.createDrafts(current.sessionId, files, !0);
+          for (let draft of drafts) this.chatDrafts.set(draft.id, draft);
+          this.refreshAttachmentViews(), this.watchUploads();
+        } catch (error) {
+          this.toast(`${this.text("attachFailed")} ${errorMessage(error)}`.trim(), "error");
+        }
+      }
+    }
+    removeAttachment(id) {
+      this.deps.getConversation?.()?.releaseDraftAttachment?.(id), this.chatDrafts.delete(id), this.refreshAttachmentViews();
+    }
+    watchUploads() {
+      this.uploadTimer === void 0 && (this.uploadTimer = setInterval(() => {
+        this.refreshAttachmentViews(), (this.chatDrafts.size === 0 || this.attachmentsSettled()) && this.stopUploadWatch();
+      }, 250));
+    }
+    stopUploadWatch() {
+      this.uploadTimer !== void 0 && (clearInterval(this.uploadTimer), this.uploadTimer = void 0);
+    }
+    attachmentsSettled() {
+      let current = this.state.chat;
+      return current === void 0 || current.attachments.every((view) => view.status !== "uploading");
+    }
+    refreshAttachmentViews() {
+      let current = this.state.chat, conversation = this.deps.getConversation?.();
+      if (current === void 0) return;
+      let uploads = conversation?.fileUploads?.getSnapshot() ?? {}, views = [];
+      for (let draft of this.chatDrafts.values()) {
+        let upload = uploads[draft.id], status = textValue(upload?.status), name = draft.name ?? draft.file?.name ?? (draft.kind === "image" ? "image" : "file");
+        status === "ready" ? views.push({ id: draft.id, name, kind: draft.kind, status: "ready" }) : status === "error" ? views.push({
+          id: draft.id,
+          name,
+          kind: draft.kind,
+          status: "error",
+          error: textValue(upload?.message) || this.text("attachFailed")
+        }) : views.push({
+          id: draft.id,
+          name,
+          kind: draft.kind,
+          status: "uploading",
+          ...typeof upload?.loaded == "number" ? { loaded: upload.loaded } : {},
+          ...typeof upload?.total == "number" ? { total: upload.total } : {}
+        });
+      }
+      this.patch({ chat: { ...current, attachments: views } });
+    }
+    clearAttachments(release) {
+      let conversation = this.deps.getConversation?.();
+      for (let draft of this.chatDrafts.values())
+        if (release)
+          try {
+            conversation?.releaseDraftAttachment?.(draft.id);
+          } catch {
+          }
+      this.chatDrafts.clear(), this.stopUploadWatch();
+      let current = this.state.chat;
+      current !== void 0 && this.patch({ chat: { ...current, attachments: [] } });
+    }
+    /** Send text and pending attachments to the open Session. */
     async sendChat(text) {
       let value = text.trim(), reference = this.chatRef, current = this.state.chat;
-      if (value === "" || reference === void 0 || current === void 0) return;
-      this.deps.isHostcTunnel;
-      let pending = {
+      if (value === "" && (current?.attachments.length ?? 0) === 0 || reference === void 0 || current === void 0) return;
+      if (current.attachments.some((view) => view.status === "uploading")) {
+        this.toast(this.text("attachUploading"), "info");
+        return;
+      }
+      if (current.attachments.some((view) => view.status === "error")) {
+        this.toast(this.text("attachFailed"), "error");
+        return;
+      }
+      let attachmentNames = current.attachments.map((view) => view.name).join(", "), pending = {
         id: ++this.chatPendingSequence,
-        text: value,
+        text: value || `[${attachmentNames}]`,
         time: Date.now()
       };
       this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: !0 } });
       try {
-        let prompt = reference.binding.session.prompt;
-        if (prompt === void 0) throw new Error2(this.text("chatUnavailable"));
-        let result = await prompt.call(reference.binding.session, [{ type: "text", text: value }], "queue"), failure = resultErrorMessage(result);
-        if (failure !== void 0) throw new Error2(failure);
+        if (current.attachments.length > 0) {
+          let conversation = this.deps.getConversation?.();
+          if (conversation?.sendSession === void 0) throw new Error2(this.text("attachUnavailable"));
+          let outcome = await conversation.sendSession(
+            reference.binding.session,
+            value,
+            current.attachments.map((view) => view.id),
+            "queue"
+          );
+          if (outcome?.kind === "error") throw new Error2(textValue(outcome.text) || this.text("chatSendFailed"));
+          this.chatDrafts.clear(), this.stopUploadWatch();
+          let latest2 = this.state.chat;
+          latest2 !== void 0 && this.patch({ chat: { ...latest2, attachments: [] } });
+        } else {
+          let prompt = reference.binding.session.prompt;
+          if (prompt === void 0) throw new Error2(this.text("chatUnavailable"));
+          let result = await prompt.call(reference.binding.session, [{ type: "text", text: value }], "queue"), failure = resultErrorMessage(result);
+          if (failure !== void 0) throw new Error2(failure);
+        }
         let latest = this.state.chat;
-        latest !== void 0 && this.patch({ chat: { ...latest, sending: !1 } }), this.syncChat();
+        latest !== void 0 && this.patch({ chat: { ...latest, sending: !1 } }), this.syncChat(), setTimeout(() => {
+          let currentChat = this.state.chat;
+          currentChat !== void 0 && this.patch({ chat: { ...currentChat, pending: currentChat.pending.filter((item) => item.id !== pending.id) } });
+        }, 5e3);
       } catch (error) {
         let latest = this.state.chat;
         throw latest !== void 0 && this.patch({
@@ -11300,6 +11528,76 @@ ${body}`,
           }
         }), this.toast(`${this.text("chatSendFailed")} ${errorMessage(error)}`.trim(), "error"), error;
       }
+    }
+    /** Download one remote artifact into the browser's local file cache. */
+    async downloadFile(sessionId, file) {
+      let path = localPathOf(file.path);
+      if (path === void 0) {
+        this.toast(this.text("downloadUnavailable"), "error");
+        return;
+      }
+      try {
+        this.toast(this.text("downloadStarted"), "info");
+        let cached = await this.files.ensure(this.state.hostKey, sessionId, path, () => this.deps.remote()?.workspaceFiles);
+        this.files.download(cached), this.toast(this.text("downloadDone"), "success");
+      } catch (error) {
+        this.toast(`${this.text("downloadFailed")} ${errorMessage(error)}`.trim(), "error");
+      }
+    }
+    /** Resolve a chat image to a blob URL backed by the local byte cache. */
+    async resolveImage(sessionId, image, signal) {
+      if (image.src !== void 0) {
+        let src = image.src;
+        if (/^(?:https?:|data:|blob:)/i.test(src)) return src;
+        let parsed = imagePathOf(src, sessionId);
+        if (parsed === void 0) return;
+        let key = imageUrlKey(this.state.hostKey, parsed.sessionId, parsed.path), existing = this.imageUrls.get(key);
+        if (existing !== void 0) return existing;
+        let file = await this.files.ensure(
+          this.state.hostKey,
+          parsed.sessionId,
+          parsed.path,
+          () => this.deps.remote()?.workspaceFiles,
+          signal
+        );
+        return this.imageUrlFor(key, file);
+      }
+      if (image.attachment !== void 0) {
+        let attachment = isRecord2(image.attachment) ? image.attachment : void 0, attachmentId = textValue(attachment?.attachmentId);
+        if (attachmentId === "") return;
+        let key = imageUrlKey(this.state.hostKey, sessionId, `attachment:${attachmentId}`), existing = this.imageUrls.get(key);
+        if (existing !== void 0) return existing;
+        let path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`, file = await this.files.ensureBytes(
+          this.state.hostKey,
+          sessionId,
+          path,
+          async () => this.readAttachmentBytes(sessionId, image.attachment),
+          signal
+        );
+        return this.imageUrlFor(key, file);
+      }
+    }
+    imageUrlFor(key, file) {
+      let existing = this.imageUrls.get(key);
+      if (existing !== void 0) return existing;
+      let url = URL.createObjectURL(this.files.blob(file));
+      return this.imageUrls.set(key, url), url;
+    }
+    async readAttachmentBytes(sessionId, attachment) {
+      let reference = this.chatRef, read = reference?.binding.session.readAttachment;
+      if (reference === void 0 || reference.binding.session === void 0 || read === void 0 || reference.binding.session.sessionId !== sessionId)
+        throw new Error2(this.text("imageUnavailable"));
+      let result = await read.call(reference.binding.session, attachment);
+      if (result == null) throw new Error2(this.text("imageUnavailable"));
+      if (typeof result == "object" && result.ok === !1) {
+        let failure = resultErrorMessage(result);
+        throw new Error2(failure ?? this.text("imageUnavailable"));
+      }
+      let value = typeof result == "object" && result.ok === !0 ? result.value : result, valueRecord = isRecord2(value) ? value : void 0, attachmentRecord = isRecord2(attachment) ? attachment : void 0, mediaType = textValue(valueRecord?.attachment && isRecord2(valueRecord.attachment) ? valueRecord.attachment.mediaType : void 0) || textValue(attachmentRecord?.mediaType);
+      return {
+        data: valueRecord?.data ?? value,
+        ...mediaType === "" ? {} : { contentType: mediaType }
+      };
     }
     async stopChat() {
       let reference = this.chatRef, current = this.state.chat;
@@ -11332,7 +11630,9 @@ ${body}`,
       this.releaseChat(), this.patch({ chatOpen: !1, chat: void 0 });
     }
     releaseChat() {
-      this.chatGeneration += 1, this.chatUnsubscribe?.(), this.chatSessionUnsubscribe?.(), this.chatUnsubscribe = void 0, this.chatSessionUnsubscribe = void 0, this.chatTarget = void 0;
+      this.chatGeneration += 1, this.clearAttachments(!0);
+      for (let url of this.imageUrls.values()) URL.revokeObjectURL(url);
+      this.imageUrls.clear(), this.chatUnsubscribe?.(), this.chatSessionUnsubscribe?.(), this.chatUnsubscribe = void 0, this.chatSessionUnsubscribe = void 0, this.chatTarget = void 0;
       let reference = this.chatRef;
       this.chatRef = void 0;
       try {
@@ -11805,6 +12105,18 @@ ${body}`,
     chatUnavailable: "\u5BF9\u8BDD\u670D\u52A1\u6682\u4E0D\u53EF\u7528\u3002",
     newSession: "\u65B0\u5EFA\u4F1A\u8BDD",
     newSessionFailed: "\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\u3002",
+    attachUnavailable: "\u9644\u4EF6\u4F20\u8F93\u670D\u52A1\u4E0D\u53EF\u7528\u3002",
+    attachFailed: "\u9644\u4EF6\u4E0A\u4F20\u5931\u8D25\u3002",
+    attachUploading: "\u9644\u4EF6\u4ECD\u5728\u4E0A\u4F20\uFF0C\u8BF7\u7A0D\u5019\u3002",
+    attachAdd: "\u6DFB\u52A0\u9644\u4EF6",
+    attachRemove: "\u79FB\u9664\u9644\u4EF6",
+    download: "\u4E0B\u8F7D",
+    downloadStarted: "\u5F00\u59CB\u4E0B\u8F7D\u8FDC\u7AEF\u6587\u4EF6\u2026",
+    downloadDone: "\u6587\u4EF6\u5DF2\u4FDD\u5B58\u5230\u672C\u673A\u3002",
+    downloadFailed: "\u4E0B\u8F7D\u5931\u8D25\u3002",
+    downloadUnavailable: "\u8BE5\u6587\u4EF6\u5730\u5740\u65E0\u6CD5\u4E0B\u8F7D\u3002",
+    imageUnavailable: "\u56FE\u7247\u8BFB\u53D6\u5931\u8D25\u3002",
+    imageLoading: "\u56FE\u7247\u52A0\u8F7D\u4E2D\u2026",
     chatLoading: "\u6B63\u5728\u52A0\u8F7D\u5BF9\u8BDD\u2026",
     chatEmpty: "\u8FD8\u6CA1\u6709\u6D88\u606F\uFF0C\u53D1\u9001\u7B2C\u4E00\u6761\u6D88\u606F\u5F00\u59CB\u5BF9\u8BDD\u3002",
     chatSendFailed: "\u53D1\u9001\u5931\u8D25\u3002",
@@ -11935,6 +12247,18 @@ ${body}`,
     chatUnavailable: "Chat is unavailable.",
     newSession: "New session",
     newSessionFailed: "Could not create a session.",
+    attachUnavailable: "Attachment transfer is unavailable.",
+    attachFailed: "Attachment upload failed.",
+    attachUploading: "Attachments are still uploading.",
+    attachAdd: "Add attachment",
+    attachRemove: "Remove attachment",
+    download: "Download",
+    downloadStarted: "Downloading the remote file\u2026",
+    downloadDone: "File saved locally.",
+    downloadFailed: "Download failed.",
+    downloadUnavailable: "This file address cannot be downloaded.",
+    imageUnavailable: "Could not read the image.",
+    imageLoading: "Loading image\u2026",
     chatLoading: "Loading conversation\u2026",
     chatEmpty: "No messages yet. Send one to start.",
     chatSendFailed: "Could not send.",
@@ -12015,6 +12339,57 @@ ${body}`,
   function remoteValue(value) {
     return isRecord2(value) && value.ok === !0 ? value.value : value;
   }
+  function textValue(value) {
+    return typeof value == "string" ? value : "";
+  }
+  function extensionOf(mediaType) {
+    switch (mediaType.toLowerCase().split(";")[0]?.trim()) {
+      case "image/png":
+        return "png";
+      case "image/jpeg":
+      case "image/jpg":
+        return "jpg";
+      case "image/gif":
+        return "gif";
+      case "image/webp":
+        return "webp";
+      case "image/svg+xml":
+        return "svg";
+      default:
+        return "bin";
+    }
+  }
+  function imageUrlKey(hostKey, sessionId, path) {
+    return `${hostKey}\0${sessionId}\0${path}`;
+  }
+  function imagePathOf(src, sessionId) {
+    if (src === "") return;
+    if (src.startsWith("dsh-resource://file/session/")) {
+      let rest = src.slice(28), slash = rest.indexOf("/");
+      if (slash <= 0) return;
+      try {
+        return {
+          sessionId: decodeURIComponent(rest.slice(0, slash)),
+          path: rest.slice(slash + 1).split("/").map((segment) => decodeURIComponent(segment)).join("/")
+        };
+      } catch {
+        return;
+      }
+    }
+    let path = src;
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+    }
+    if (path.startsWith("file://") && (path = path.slice(7)), !/^[a-z][a-z0-9+.-]*:/i.test(path))
+      return { sessionId, path };
+  }
+  function localPathOf(src) {
+    let parsed = imagePathOf(src, "");
+    if (parsed !== void 0) return parsed.path;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(src))
+      return src;
+  }
   function isOnlineStatus(status) {
     return status === void 0 || status.mode !== "remote" || status.connected !== !1;
   }
@@ -12093,6 +12468,140 @@ ${body}`,
     return lang === "zh" ? `${days} \u5929\u524D` : `${days}d ago`;
   }
 
+  // source/packages/plugin/src/client/lite/markdown.ts
+  init_page_globals();
+  var BLOCK_START = /^(?:#{1,6}\s|```|~~~|>\s?|[-*+]\s|\d+[.)]\s|(?:---+|___+|\*\*\*+)\s*$)/;
+  function isBlockStart(line) {
+    return BLOCK_START.test(line);
+  }
+  function parseMarkdown(input) {
+    let lines = input.replace(/\r\n?/g, `
+`).split(`
+`), blocks = [], index = 0;
+    for (; index < lines.length; ) {
+      let line = lines[index] ?? "";
+      if (line.trim() === "") {
+        index += 1;
+        continue;
+      }
+      let fence = /^(```+|~~~+)\s*([^\s`]*)\s*$/.exec(line);
+      if (fence !== null) {
+        let marker = fence[1] ?? "```", lang = fence[2] ?? "", code = [];
+        for (index += 1; index < lines.length && !(lines[index] ?? "").startsWith(marker); )
+          code.push(lines[index] ?? ""), index += 1;
+        index < lines.length && (index += 1), blocks.push({ kind: "code", lang, code: code.join(`
+`) });
+        continue;
+      }
+      let heading = /^(#{1,6})\s+(.*)$/.exec(line);
+      if (heading !== null) {
+        blocks.push({ kind: "heading", level: heading[1]?.length ?? 1, text: heading[2] ?? "" }), index += 1;
+        continue;
+      }
+      if (/^(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+        blocks.push({ kind: "hr" }), index += 1;
+        continue;
+      }
+      if (/^>\s?/.test(line)) {
+        let quote = [];
+        for (; index < lines.length && /^>\s?/.test(lines[index] ?? ""); )
+          quote.push((lines[index] ?? "").replace(/^>\s?/, "")), index += 1;
+        blocks.push({ kind: "quote", text: quote.join(`
+`) });
+        continue;
+      }
+      let listItem = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+      if (listItem !== null) {
+        let ordered = /\d/.test(listItem[1] ?? ""), items = [];
+        for (; index < lines.length; ) {
+          let item = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(lines[index] ?? "");
+          if (item === null) break;
+          items.push(item[2] ?? ""), index += 1;
+        }
+        blocks.push({ kind: "list", ordered, items });
+        continue;
+      }
+      let paragraph = [];
+      for (; index < lines.length; ) {
+        let next = lines[index] ?? "";
+        if (next.trim() === "" || paragraph.length > 0 && isBlockStart(next)) break;
+        paragraph.push(next), index += 1;
+      }
+      paragraph.length > 0 && blocks.push({ kind: "paragraph", text: paragraph.join(`
+`) });
+    }
+    return blocks;
+  }
+  function parseInline(input) {
+    let tokens = [], text = "", flush = () => {
+      text !== "" && (tokens.push({ kind: "text", text }), text = "");
+    };
+    for (let index = 0; index < input.length; ) {
+      let char = input[index] ?? "";
+      if (char === "`") {
+        let end = input.indexOf("`", index + 1);
+        if (end > index + 1) {
+          flush(), tokens.push({ kind: "code", text: input.slice(index + 1, end) }), index = end + 1;
+          continue;
+        }
+      }
+      if (char === "!" && input[index + 1] === "[") {
+        let image = parseLinkLike(input, index + 1);
+        if (image !== void 0) {
+          flush(), tokens.push({ kind: "image", src: image.href, alt: image.label }), index = image.end;
+          continue;
+        }
+      }
+      if (char === "[") {
+        let link = parseLinkLike(input, index);
+        if (link !== void 0) {
+          flush(), tokens.push({ kind: "link", href: link.href, children: parseInline(link.label) }), index = link.end;
+          continue;
+        }
+      }
+      if ((char === "*" || char === "_") && input[index + 1] === char) {
+        let marker = `${char}${char}`, end = input.indexOf(marker, index + 2);
+        if (end > index + 2) {
+          flush();
+          let inner = input.slice(index + 2, end);
+          tokens.push(inner === "" ? { kind: "text", text: inner } : { kind: "strong", children: parseInline(inner) }), index = end + 2;
+          continue;
+        }
+      }
+      if (char === "*" || char === "_") {
+        let end = input.indexOf(char, index + 1);
+        if (end > index + 1) {
+          let inner = input.slice(index + 1, end);
+          if (inner.trim() !== "" && !/^\s|\s$/.test(inner)) {
+            flush(), tokens.push({ kind: "em", children: parseInline(inner) }), index = end + 1;
+            continue;
+          }
+        }
+      }
+      text += char, index += 1;
+    }
+    return flush(), tokens;
+  }
+  function parseLinkLike(input, start) {
+    let labelEnd = findClosing(input, start + 1, "[", "]");
+    if (labelEnd === -1 || input[labelEnd + 1] !== "(") return;
+    let hrefEnd = findClosing(input, labelEnd + 2, "(", ")");
+    if (hrefEnd === -1) return;
+    let href = input.slice(labelEnd + 2, hrefEnd).trim().replace(/^<|>$/g, "");
+    if (href !== "")
+      return { label: input.slice(start + 1, labelEnd), href, end: hrefEnd + 1 };
+  }
+  function findClosing(input, from, open, close) {
+    let depth = 1;
+    for (let index = from; index < input.length; index += 1) {
+      let char = input[index];
+      if (char === open) depth += 1;
+      else if (char === close && (depth -= 1, depth === 0))
+        return index;
+    }
+    return -1;
+  }
+
   // source/packages/plugin/src/client/lite/app.ts
   var MODEL_PLACEHOLDER = "\u2014";
   function createLiteApp(React, runtime) {
@@ -12141,8 +12650,143 @@ ${body}`,
         h("path", { d: "M7 8h7M7 12h4M3 21h18M9 18v3M15 18v3" })
       );
     }
+    function RemoteImage(props) {
+      let direct = props.image.src !== void 0 && /^(?:https?:|data:|blob:)/i.test(props.image.src), attachmentId = props.image.attachment !== null && typeof props.image.attachment == "object" && typeof props.image.attachment.attachmentId == "string" ? props.image.attachment.attachmentId : "", [visible, setVisible] = React.useState(!1), [url, setUrl] = React.useState(void 0), [failed, setFailed] = React.useState(!1), boxRef = React.useRef(null);
+      React.useEffect(() => {
+        setVisible(!1);
+        let element = boxRef.current;
+        if (element === null) return;
+        if (typeof IntersectionObserver > "u") {
+          setVisible(!0);
+          return;
+        }
+        let observer = new IntersectionObserver((entries) => {
+          entries.some((entry) => entry.isIntersecting) && (setVisible(!0), observer.disconnect());
+        }, { rootMargin: "240px 0px" });
+        return observer.observe(element), () => observer.disconnect();
+      }, [props.sessionId, props.image.src, attachmentId]), React.useEffect(() => {
+        if (!visible) return;
+        if (direct) {
+          setUrl(props.image.src), setFailed(!1);
+          return;
+        }
+        let cancelled = !1, controller = new AbortController();
+        return setUrl(void 0), setFailed(!1), runtime.prioritizeImage(props.sessionId, props.image), runtime.resolveImage(props.sessionId, props.image, controller.signal).then(
+          (resolved) => {
+            cancelled || setUrl(resolved);
+          },
+          () => {
+            cancelled || setFailed(!0);
+          }
+        ), () => {
+          cancelled = !0, controller.abort();
+        };
+      }, [visible, props.sessionId, props.image.src, attachmentId]);
+      let content = failed ? h("span", { className: "dshRemoteLiteChatImageFallback isFailed" }, props.image.alt ?? props.t("imageUnavailable")) : url === void 0 ? h("span", { className: "dshRemoteLiteChatImageFallback isPending" }, visible ? props.t("imageLoading") : props.image.alt ?? "image") : h("img", {
+        className: "dshRemoteLiteChatImage",
+        src: url,
+        alt: props.image.alt ?? "",
+        loading: "lazy",
+        decoding: "async"
+      });
+      return h("span", {
+        className: "dshRemoteLiteChatImageBox",
+        ref: (element) => {
+          boxRef.current = element;
+        }
+      }, content);
+    }
+    function inlineTokens(tokens, context) {
+      return tokens.map((token, index) => {
+        let key = `${index}:${token.kind}`;
+        switch (token.kind) {
+          case "text":
+            return token.text;
+          case "code":
+            return h("code", { key, className: "dshRemoteLiteMarkdownCode" }, token.text);
+          case "strong":
+            return h("strong", { key }, ...inlineTokens(token.children, context));
+          case "em":
+            return h("em", { key }, ...inlineTokens(token.children, context));
+          case "image":
+            return h(RemoteImage, {
+              key,
+              sessionId: context.sessionId,
+              image: { src: token.src, alt: token.alt },
+              t: context.t
+            });
+          case "link": {
+            if (/^(?:https?:|mailto:|#)/i.test(token.href))
+              return h("a", {
+                key,
+                href: token.href,
+                className: "dshRemoteLiteMarkdownLink",
+                target: token.href.startsWith("#") ? void 0 : "_blank",
+                rel: "noopener noreferrer"
+              }, ...inlineTokens(token.children, context));
+            let label = token.children.map((child) => child.kind === "text" ? child.text : "").join("") || token.href;
+            return h("button", {
+              key,
+              type: "button",
+              className: "dshRemoteLiteMarkdownFileLink",
+              title: context.t("download"),
+              onClick: () => {
+                runtime.downloadFile(context.sessionId, { name: label, path: token.href });
+              }
+            }, ...inlineTokens(token.children, context), h("span", { className: "dshRemoteLiteDownloadGlyph", "aria-hidden": !0 }, " \u2193"));
+          }
+          default:
+            return null;
+        }
+      });
+    }
+    function renderMarkdown(text, context) {
+      return parseMarkdown(text).map((block, index) => {
+        let key = `${index}:${block.kind}`;
+        switch (block.kind) {
+          case "heading": {
+            let tag = `h${Math.min(6, Math.max(1, block.level))}`;
+            return h(tag, { key, className: `dshRemoteLiteMarkdownHeading is${block.level}` }, ...inlineTokens(parseInline(block.text), context));
+          }
+          case "code":
+            return h(
+              "pre",
+              { key, className: "dshRemoteLiteMarkdownPre" },
+              h("code", { className: block.lang === "" ? void 0 : `language-${block.lang}` }, block.code)
+            );
+          case "list":
+            return h(
+              block.ordered ? "ol" : "ul",
+              { key, className: "dshRemoteLiteMarkdownList" },
+              ...block.items.map((item, itemIndex) => h("li", { key: itemIndex }, ...inlineTokens(parseInline(item), context)))
+            );
+          case "quote":
+            return h("blockquote", { key, className: "dshRemoteLiteMarkdownQuote" }, ...inlineTokens(parseInline(block.text), context));
+          case "hr":
+            return h("hr", { key, className: "dshRemoteLiteMarkdownHr" });
+          case "paragraph":
+          default:
+            return h("p", { key, className: "dshRemoteLiteMarkdownP" }, ...inlineTokens(parseInline(block.text), context));
+        }
+      });
+    }
+    function fileButtons(files, sessionId, t) {
+      return files.length === 0 ? null : h(
+        "div",
+        { className: "dshRemoteLiteChatFiles" },
+        ...files.map((file) => h("button", {
+          key: file.path,
+          type: "button",
+          className: "dshRemoteLiteChatFile",
+          title: file.path,
+          onClick: () => {
+            runtime.downloadFile(sessionId, file);
+          }
+        }, h("span", { className: "dshRemoteLiteDownloadGlyph", "aria-hidden": !0 }, "\u2193"), h("span", null, t("download"), " ", file.name)))
+      );
+    }
     function ChatView(props) {
-      let { chat, lang, t, session } = props, [draft, setDraft] = React.useState(""), scrollRef = React.useRef(null), stick = React.useRef(!0), lastMessage = chat.messages[chat.messages.length - 1];
+      let { chat, lang, t, session } = props, [draft, setDraft] = React.useState(""), scrollRef = React.useRef(null), fileInputRef = React.useRef(null), stick = React.useRef(!0), lastMessage = chat.messages[chat.messages.length - 1], uploading = chat.attachments.some((view) => view.status === "uploading"), attachmentError = chat.attachments.some((view) => view.status === "error");
       React.useEffect(() => {
         stick.current = !0;
         let element = scrollRef.current;
@@ -12160,7 +12804,7 @@ ${body}`,
         stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
       }, send = async () => {
         let text = draft.trim();
-        if (!(text === "" || chat.sending || chat.loading)) {
+        if (!(text === "" && chat.attachments.length === 0 || chat.sending || chat.loading || uploading || attachmentError)) {
           setDraft("");
           try {
             await runtime.sendChat(text);
@@ -12168,7 +12812,33 @@ ${body}`,
             setDraft((previous) => previous === "" ? text : previous);
           }
         }
-      }, modelSelect = () => {
+      }, addFiles = (files) => {
+        files.length !== 0 && runtime.attachFiles(files);
+      }, attachmentStrip = () => chat.attachments.length === 0 ? null : h(
+        "div",
+        { className: "dshRemoteLiteChatAttachments" },
+        ...chat.attachments.map((view) => {
+          let percent = view.total !== void 0 && view.total > 0 && view.loaded !== void 0 ? Math.min(100, Math.round(view.loaded / view.total * 100)) : void 0;
+          return h(
+            "div",
+            {
+              key: view.id,
+              className: `dshRemoteLiteChatAttachment is${capitalize(view.status)}`,
+              title: view.error ?? view.name
+            },
+            h("span", { className: "dshRemoteLiteChatAttachmentIcon", "aria-hidden": !0 }, view.kind === "image" ? "\u25A7" : "\u25A4"),
+            h("span", { className: "dshRemoteLiteChatAttachmentName" }, view.name),
+            view.status === "uploading" ? h("span", { className: "dshRemoteLiteChatAttachmentState" }, percent === void 0 ? t("loading") : `${percent}%`) : view.status === "error" ? h("span", { className: "dshRemoteLiteChatAttachmentState isError" }, view.error ?? t("attachFailed")) : h("span", { className: "dshRemoteLiteChatAttachmentState isReady" }, "\u2713"),
+            h("button", {
+              type: "button",
+              className: "dshRemoteLiteChatAttachmentRemove",
+              title: t("attachRemove"),
+              "aria-label": t("attachRemove"),
+              onClick: () => runtime.removeAttachment(view.id)
+            }, "\xD7")
+          );
+        })
+      ), modelSelect = () => {
         let catalog = props.catalog;
         if (catalog === void 0 || catalog.groups.length === 0) return null;
         let value = props.currentModel === void 0 ? "" : `${props.currentModel.provider}::${props.currentModel.model}`;
@@ -12201,6 +12871,17 @@ ${body}`,
               "div",
               { className: "dshRemoteLiteChatBubble" },
               h("div", { className: "dshRemoteLiteChatBubbleText" }, message.text),
+              (message.images ?? []).filter((image) => image.inline !== !0).length === 0 ? null : h(
+                "div",
+                { className: "dshRemoteLiteChatImages" },
+                ...(message.images ?? []).filter((image) => image.inline !== !0).map((image, index) => h(RemoteImage, {
+                  key: `${message.key}:${index}`,
+                  sessionId: session.id,
+                  image,
+                  t
+                }))
+              ),
+              fileButtons(message.files ?? [], session.id, t),
               h(
                 "div",
                 { className: "dshRemoteLiteChatBubbleMeta" },
@@ -12223,7 +12904,18 @@ ${body}`,
                 h("summary", null, t("chatReasoning")),
                 h("div", { className: "dshRemoteLiteChatBubbleText" }, message.reasoning)
               ),
-              message.text === "" ? null : h("div", { className: "dshRemoteLiteChatBubbleText" }, message.text),
+              message.text === "" ? null : h("div", { className: "dshRemoteLiteChatBubbleText" }, ...renderMarkdown(message.text, { sessionId: session.id, t })),
+              (message.images ?? []).filter((image) => image.inline !== !0).length === 0 ? null : h(
+                "div",
+                { className: "dshRemoteLiteChatImages" },
+                ...(message.images ?? []).filter((image) => image.inline !== !0).map((image, index) => h(RemoteImage, {
+                  key: `${message.key}:${index}`,
+                  sessionId: session.id,
+                  image,
+                  t
+                }))
+              ),
+              fileButtons(message.files ?? [], session.id, t),
               message.interrupted === !0 ? h("div", { className: "dshRemoteLiteChatBubbleMeta isError" }, lang === "zh" ? "\u5DF2\u505C\u6B62" : "Stopped") : null,
               h(
                 "div",
@@ -12237,11 +12929,16 @@ ${body}`,
           let [title, ...rest] = message.text.split(`
 `);
           return h(
-            "details",
-            { key: message.key, className: `dshRemoteLiteChatTool${message.status === "error" ? " isError" : ""}` },
-            h("summary", null, title),
-            h("pre", null, rest.join(`
+            "div",
+            { key: message.key, className: "dshRemoteLiteChatToolWrap" },
+            h(
+              "details",
+              { className: `dshRemoteLiteChatTool${message.status === "error" ? " isError" : ""}` },
+              h("summary", null, title),
+              h("pre", null, rest.join(`
 `))
+            ),
+            fileButtons(message.files ?? [], session.id, t)
           );
         }
         return message.role === "error" ? h("div", { key: message.key, className: "dshRemoteLiteChatError", role: "alert" }, message.text) : h("div", { key: message.key, className: "dshRemoteLiteChatSystem" }, message.text);
@@ -12306,30 +13003,64 @@ ${body}`,
         h(
           "div",
           { className: "dshRemoteLiteChatComposer" },
-          h("textarea", {
-            rows: 2,
-            value: draft,
-            placeholder: t("chatPlaceholder"),
-            "aria-label": t("chatPlaceholder"),
-            disabled: chat.loading,
-            onInput: (event) => setDraft(event.target.value),
-            onChange: (event) => setDraft(event.target.value),
-            onKeyDown: (event) => {
-              event.key !== "Enter" || event.shiftKey || event.isComposing || (event.preventDefault(), send());
+          h("input", {
+            type: "file",
+            multiple: !0,
+            ref: (element) => {
+              fileInputRef.current = element;
+            },
+            className: "dshRemoteLiteChatFileInput",
+            tabIndex: -1,
+            "aria-hidden": !0,
+            onChange: (event) => {
+              let input = event.target;
+              addFiles(Array.from(input.files ?? [])), input.value = "";
             }
           }),
           h(
             "div",
-            { className: "dshRemoteLiteChatComposerActions" },
-            h("span", { className: "dshRemoteLiteChatHint" }, t("chatOnlyText")),
-            h("button", {
-              type: "button",
-              className: "dshRemoteLiteButton isPrimary",
-              disabled: draft.trim() === "" || chat.sending || chat.loading,
-              onClick: () => {
-                send();
+            { className: "dshRemoteLiteChatComposerBody" },
+            attachmentStrip(),
+            h("textarea", {
+              rows: 2,
+              value: draft,
+              placeholder: t("chatPlaceholder"),
+              "aria-label": t("chatPlaceholder"),
+              disabled: chat.loading,
+              onInput: (event) => setDraft(event.target.value),
+              onChange: (event) => setDraft(event.target.value),
+              onPaste: (event) => {
+                let files = Array.from(event.clipboardData?.files ?? []);
+                files.length !== 0 && (event.preventDefault(), addFiles(files));
+              },
+              onKeyDown: (event) => {
+                event.key !== "Enter" || event.shiftKey || event.isComposing || (event.preventDefault(), send());
               }
-            }, chat.sending ? t("chatPending") : t("chatSend"))
+            }),
+            h(
+              "div",
+              { className: "dshRemoteLiteChatComposerActions" },
+              h(
+                "div",
+                { className: "dshRemoteLiteChatComposerMeta" },
+                h("button", {
+                  type: "button",
+                  className: "dshRemoteLiteChatAttachButton",
+                  title: t("attachAdd"),
+                  disabled: chat.loading || chat.sending,
+                  onClick: () => fileInputRef.current?.click()
+                }, h("span", { "aria-hidden": !0 }, "\uFF0B"), t("attachAdd")),
+                h("span", { className: "dshRemoteLiteChatHint" }, t("chatOnlyText"))
+              ),
+              h("button", {
+                type: "button",
+                className: "dshRemoteLiteButton isPrimary",
+                disabled: draft.trim() === "" && chat.attachments.length === 0 || chat.sending || chat.loading || uploading || attachmentError,
+                onClick: () => {
+                  send();
+                }
+              }, chat.sending ? t("chatPending") : t(uploading ? "loading" : "chatSend"))
+            )
           )
         )
       );
@@ -12421,18 +13152,18 @@ ${body}`,
       );
     }
     function Panel() {
-      let state = useRuntimeState(), lang = runtime.lang, t = (key, vars) => fill(runtime.text(key), vars), index = runtime.cachedIndex(), workspaces = runtime.liveWorkspaces(), sessions = runtime.liveSessions(), stats = runtime.cache.stats(state.hostKey), files = runtime.files.stats(), scheduler = runtime.schedulerView(), status = state.status, remote = status?.mode === "remote", online = !remote || status?.connected !== !1, query = state.query.trim().toLowerCase(), modelQuery = state.modelQuery.trim().toLowerCase(), workspaceTitle = React.useMemo(() => {
+      let state = useRuntimeState(), lang = runtime.lang, t = (key, vars) => fill(runtime.text(key), vars), index = runtime.cachedIndex(), workspaces = runtime.liveWorkspaces(), sessions = runtime.liveSessions(), stats = runtime.cache.stats(state.hostKey), files = runtime.files.stats(), scheduler = runtime.schedulerView(), status = state.status, remote = status?.mode === "remote", online = !remote || status?.connected !== !1, query = state.query.trim().toLowerCase(), modelQuery = state.modelQuery.trim().toLowerCase(), archivedIds = React.useMemo(() => new Set(index.archivedSessionIds ?? []), [index.archivedSessionIds]), activeSessions = React.useMemo(() => sessions.filter((session) => !archivedIds.has(session.id)), [sessions, archivedIds]), workspaceTitle = React.useMemo(() => {
         let map = /* @__PURE__ */ new Map();
         for (let workspace of workspaces) map.set(workspace.workspaceId, workspace.title || workspace.path);
         return map;
       }, [workspaces]), filteredWorkspaces = React.useMemo(() => query === "" ? workspaces : workspaces.filter((workspace) => workspace.title.toLowerCase().includes(query) || workspace.path.toLowerCase().includes(query)), [workspaces, query]), scopedSessions = React.useMemo(() => {
         let selected = state.selectedWorkspaceId, workspaceSessionIds = selected === void 0 ? void 0 : new Set(workspaces.find((workspace) => workspace.workspaceId === selected)?.sessionIds ?? []);
-        return sessions.filter((session) => workspaceSessionIds === void 0 || workspaceSessionIds.has(session.id)).filter((session) => {
+        return activeSessions.filter((session) => workspaceSessionIds === void 0 || workspaceSessionIds.has(session.id)).filter((session) => {
           if (query === "") return !0;
           let workspace = workspaceTitle.get(workspaceIdOf(session.id, workspaces) ?? "") ?? "", model = modelLabel(session, index.models);
           return session.displayTitle.toLowerCase().includes(query) || (session.cwd ?? "").toLowerCase().includes(query) || session.id.toLowerCase().includes(query) || workspace.toLowerCase().includes(query) || model.toLowerCase().includes(query);
         }).sort((left, right) => right.updatedAt - left.updatedAt);
-      }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models]), selectedSession = state.selectedSessionId === void 0 ? void 0 : sessions.find((session) => session.id === state.selectedSessionId) ?? index.sessions.find((session) => session.id === state.selectedSessionId), chatting = state.chatOpen && selectedSession !== void 0, chat = chatting && state.chat?.sessionId === selectedSession.id ? state.chat : void 0, detail = state.detail ?? (selectedSession === void 0 ? void 0 : runtime.peekDetail(selectedSession.id)), currentModel = selectedSession === void 0 ? void 0 : effectiveModel(selectedSession, state.pendingModel, detail, index.models), catalog = index.models, groups = React.useMemo(() => catalog === void 0 ? [] : modelQuery === "" ? catalog.groups : catalog.groups.map((group) => ({
+      }, [activeSessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models]), selectedSession = state.selectedSessionId === void 0 ? void 0 : sessions.find((session) => session.id === state.selectedSessionId) ?? index.sessions.find((session) => session.id === state.selectedSessionId), chatting = state.chatOpen && selectedSession !== void 0, chat = chatting && state.chat?.sessionId === selectedSession.id ? state.chat : void 0, detail = state.detail ?? (selectedSession === void 0 ? void 0 : runtime.peekDetail(selectedSession.id)), currentModel = selectedSession === void 0 ? void 0 : effectiveModel(selectedSession, state.pendingModel, detail, index.models), catalog = index.models, groups = React.useMemo(() => catalog === void 0 ? [] : modelQuery === "" ? catalog.groups : catalog.groups.map((group) => ({
         ...group,
         models: group.models.filter((model) => model.name.toLowerCase().includes(modelQuery) || model.id.toLowerCase().includes(modelQuery) || group.name.toLowerCase().includes(modelQuery))
       })).filter((group) => group.models.length > 0), [catalog, modelQuery]), modelCount = catalog?.groups.reduce((count, group) => count + group.models.length, 0) ?? 0, loading = !(workspaces.length > 0 || sessions.length > 0) && (scheduler.running !== void 0 || !scheduler.idle), openLiteToast = (text, kind = "info") => runtime.toast(text, kind), copyPath = (path) => {
@@ -12634,7 +13365,7 @@ ${body}`,
               "dl",
               { className: "dshRemoteLiteFacts" },
               h("div", null, h("dt", null, t("workspace")), h("dd", null, remote ? status?.target?.name ?? t("remoteHost") : t("localHost"))),
-              h("div", null, h("dt", null, t("sessionCount", { count: sessions.length })), h("dd", null, stats.savedAt === 0 ? t("cacheNever") : t("cacheLastSync", { time: formatTime(stats.savedAt, lang) }))),
+              h("div", null, h("dt", null, t("sessionCount", { count: activeSessions.length })), h("dd", null, stats.savedAt === 0 ? t("cacheNever") : t("cacheLastSync", { time: formatTime(stats.savedAt, lang) }))),
               h("div", null, h("dt", null, t("model")), h("dd", null, modelCount === 0 ? t("noModels") : `${modelCount}`))
             ),
             remote ? null : h("p", { className: "dshRemoteLiteNotice" }, t("localOnlyNotice"))
@@ -12809,7 +13540,7 @@ ${body}`,
             },
             h("span", { className: "dshRemoteLiteRailGlyph" }, "\u25C8"),
             h("span", { className: "dshRemoteLiteRailText" }, t("allSessions")),
-            h("span", { className: "dshRemoteLiteRailCount" }, String(sessions.length))
+            h("span", { className: "dshRemoteLiteRailCount" }, String(activeSessions.length))
           ),
           ...filteredWorkspaces.map((workspace) => h(
             "button",
@@ -12960,7 +13691,7 @@ ${body}`,
             "div",
             { className: "dshRemoteLiteTabs", role: "tablist" },
             tabButton("workspaces", t("tabsWorkspaces"), workspaces.length),
-            tabButton("sessions", t("tabsSessions"), sessions.length),
+            tabButton("sessions", t("tabsSessions"), activeSessions.length),
             tabButton("models", t("tabsModels"), modelCount)
           )
         ),
@@ -12970,6 +13701,9 @@ ${body}`,
       );
     }
     return { Panel, Icon, ToastHost };
+  }
+  function capitalize(value) {
+    return value === "" ? value : value[0]?.toUpperCase() + value.slice(1);
   }
   function fill(template, vars) {
     return vars === void 0 ? template : template.replace(/\{(\w+)\}/g, (_match, key) => String(vars[key] ?? ""));
@@ -13196,7 +13930,7 @@ ${body}`,
 .dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
 .dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
 .dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
-.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.dshRemoteLiteChatComposerActions{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:8px;width:100%}
 .dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
 .dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
 .dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
@@ -13215,8 +13949,52 @@ ${body}`,
 .dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 .dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
 
+
+.dshRemoteLiteChatFileInput{display:none}
+.dshRemoteLiteChatComposerBody{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:7px}
+.dshRemoteLiteChatAttachments{display:flex;flex-wrap:wrap;gap:5px}
+.dshRemoteLiteChatAttachment{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 5px 3px 7px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer2);color:var(--rl-secondary);font-size:11px}
+.dshRemoteLiteChatAttachment.isError{border-color:color-mix(in srgb,var(--rl-error) 35%,transparent);color:var(--rl-error)}
+.dshRemoteLiteChatAttachmentIcon{color:var(--rl-tertiary)}
+.dshRemoteLiteChatAttachmentName{min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshRemoteLiteChatAttachmentState{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
+.dshRemoteLiteChatAttachmentState.isError{color:var(--rl-error)}
+.dshRemoteLiteChatAttachmentState.isReady{color:var(--rl-success)}
+.dshRemoteLiteChatAttachmentRemove{display:inline-grid;place-items:center;width:18px;height:18px;border:0;border-radius:50%;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1;cursor:pointer;opacity:.65}
+.dshRemoteLiteChatAttachmentRemove:hover{opacity:1;background:var(--rl-hover)}
+.dshRemoteLiteChatComposerMeta{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.dshRemoteLiteChatAttachButton{display:inline-flex;align-items:center;gap:4px;min-height:27px;padding:0 9px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
+.dshRemoteLiteChatAttachButton:hover{background:var(--rl-hover);color:var(--rl-text)}
+.dshRemoteLiteChatAttachButton:disabled{opacity:.5;cursor:default}
+.dshRemoteLiteChatFiles{display:flex;flex-wrap:wrap;gap:5px}
+.dshRemoteLiteChatFile{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-height:25px;padding:0 8px;border:1px solid var(--rl-border);border-radius:6px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshRemoteLiteChatFile:hover{border-color:color-mix(in srgb,var(--rl-brand) 32%,var(--rl-border));color:var(--rl-text)}
+.dshRemoteLiteDownloadGlyph{color:var(--rl-brand);font-weight:700}
+.dshRemoteLiteChatImageBox{display:inline-block;max-width:100%;min-width:80px;min-height:44px;vertical-align:top}.dshRemoteLiteChatImages{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;margin:3px 0}
+.dshRemoteLiteChatImage{display:block;max-width:100%;max-height:320px;width:auto;height:auto;border-radius:8px;border:1px solid var(--rl-border-soft);object-fit:contain;background:var(--rl-layer2)}
+.dshRemoteLiteChatImageFallback{display:flex;align-items:center;justify-content:center;min-height:80px;padding:10px;border:1px dashed var(--rl-border);border-radius:8px;background:var(--rl-layer2);color:var(--rl-tertiary);font-size:11px;text-align:center}
+.dshRemoteLiteChatImageFallback.isPending{animation:dshRemoteLitePulse 1.2s ease-in-out infinite}
+.dshRemoteLiteChatToolWrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+.dshRemoteLiteChatComposer>.dshRemoteLiteChatComposerBody>textarea{width:100%}
+.dshRemoteLiteMarkdownP{margin:0 0 8px;white-space:pre-wrap}
+.dshRemoteLiteMarkdownP:last-child{margin-bottom:0}
+.dshRemoteLiteMarkdownHeading{margin:10px 0 6px;font-weight:650;line-height:1.35}
+.dshRemoteLiteMarkdownHeading.is1{font-size:18px}
+.dshRemoteLiteMarkdownHeading.is2{font-size:16px}
+.dshRemoteLiteMarkdownHeading.is3{font-size:14px}
+.dshRemoteLiteMarkdownHeading.is4,.dshRemoteLiteMarkdownHeading.is5,.dshRemoteLiteMarkdownHeading.is6{font-size:13px}
+.dshRemoteLiteMarkdownHeading:first-child{margin-top:0}
+.dshRemoteLiteMarkdownPre{margin:7px 0;padding:9px 10px;max-height:360px;overflow:auto;border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer3) 50%,var(--rl-bg));font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;tab-size:2}
+.dshRemoteLiteMarkdownCode{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--rl-layer3) 75%,transparent);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
+.dshRemoteLiteMarkdownList{margin:5px 0 8px;padding-left:20px}
+.dshRemoteLiteMarkdownList li{margin:2px 0;white-space:pre-wrap}
+.dshRemoteLiteMarkdownQuote{margin:7px 0;padding:4px 10px;border-left:3px solid color-mix(in srgb,var(--rl-brand) 45%,transparent);color:var(--rl-secondary);white-space:pre-wrap}
+.dshRemoteLiteMarkdownHr{margin:10px 0;border:0;border-top:1px solid var(--rl-border-soft)}
+.dshRemoteLiteMarkdownLink{color:var(--rl-brand);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+.dshRemoteLiteMarkdownFileLink{display:inline-flex;align-items:center;gap:2px;padding:0;border:0;background:transparent;color:var(--rl-brand);font:inherit;font-size:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer;overflow-wrap:anywhere}
+
 @media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatComposerMeta{gap:5px}.dshRemoteLiteChatHint{display:none}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 .dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 @media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 `;
@@ -13779,7 +14557,10 @@ ${body}`,
         "remote",
         "remote.models",
         "remote.session",
-        "remote.workspaceFiles"
+        "remote.workspaceFiles",
+        // Attachments use the official composer draft/upload path.
+        "conversation",
+        "fileUpload"
       ];
       function RemoteModeAction(props) {
         let { t } = props, [open, setOpen] = React.useState(!1), [status, setStatus] = React.useState(void 0), [devices, setDevices] = React.useState([]), [hostRegistrationCode, setHostRegistrationCode] = React.useState(""), [email, setEmail] = React.useState(""), [password, setPassword] = React.useState(""), hostVerification = useAccountVerification(React, status?.serverUrl), [busy, setBusy] = React.useState(!1), [progress, setProgress] = React.useState(void 0), progressRun = React.useRef(0), [error, setError] = React.useState(void 0), [supported, setSupported] = React.useState(!0), refresh = async () => {
@@ -14037,6 +14818,7 @@ ${body}`,
           control,
           openRemote,
           isHostcTunnel,
+          getConversation: () => ctx.get("conversation"),
           portal
         }, clientModuleId);
         ctx.effect(() => () => remoteLite.dispose(), "ds-harness-remote: lite runtime"), ctx.slots.inject("main", () => ctx.slots.register({

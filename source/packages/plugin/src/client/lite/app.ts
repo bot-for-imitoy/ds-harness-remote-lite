@@ -10,6 +10,8 @@ import {
   formatBytes,
   formatRelative,
   formatTime,
+  type LiteChatFile,
+  type LiteChatImage,
   type LiteChatMessage,
   type LiteChatState,
   type LitePendingModel,
@@ -19,6 +21,7 @@ import {
   type RemoteLiteRuntime,
 } from './runtime.js'
 import type { LiteDetail, LiteModelCatalog, LiteSession, LiteWorkspace } from './cache.js'
+import { parseInline, parseMarkdown, type InlineToken } from './markdown.js'
 
 type ReactLike = {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -94,6 +97,159 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
   }
 
 
+
+  function RemoteImage(props: {
+    sessionId: string
+    image: LiteChatImage
+    t: (key: string) => string
+  }): unknown {
+    const direct = props.image.src !== undefined && /^(?:https?:|data:|blob:)/i.test(props.image.src)
+    const attachmentId = props.image.attachment !== null && typeof props.image.attachment === 'object'
+      && typeof (props.image.attachment as { attachmentId?: unknown }).attachmentId === 'string'
+      ? (props.image.attachment as { attachmentId: string }).attachmentId
+      : ''
+    const [visible, setVisible] = React.useState(false)
+    const [url, setUrl] = React.useState<string | undefined>(undefined)
+    const [failed, setFailed] = React.useState(false)
+    const boxRef = React.useRef<HTMLElement | null>(null)
+
+    React.useEffect(() => {
+      setVisible(false)
+      const element = boxRef.current
+      if (element === null) return
+      if (typeof IntersectionObserver === 'undefined') {
+        setVisible(true)
+        return
+      }
+      const observer = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return
+        setVisible(true)
+        observer.disconnect()
+      }, { rootMargin: '240px 0px' })
+      observer.observe(element)
+      return () => observer.disconnect()
+    }, [props.sessionId, props.image.src, attachmentId])
+
+    React.useEffect(() => {
+      if (!visible) return
+      if (direct) {
+        setUrl(props.image.src)
+        setFailed(false)
+        return
+      }
+      let cancelled = false
+      const controller = new AbortController()
+      setUrl(undefined)
+      setFailed(false)
+      runtime.prioritizeImage(props.sessionId, props.image)
+      void runtime.resolveImage(props.sessionId, props.image, controller.signal).then(
+        resolved => { if (!cancelled) setUrl(resolved) },
+        () => { if (!cancelled) setFailed(true) },
+      )
+      return () => { cancelled = true; controller.abort() }
+    }, [visible, props.sessionId, props.image.src, attachmentId])
+
+    const content = failed
+      ? h('span', { className: 'dshRemoteLiteChatImageFallback isFailed' }, props.image.alt ?? props.t('imageUnavailable'))
+      : url === undefined
+        ? h('span', { className: 'dshRemoteLiteChatImageFallback isPending' }, visible ? props.t('imageLoading') : (props.image.alt ?? 'image'))
+        : h('img', {
+          className: 'dshRemoteLiteChatImage',
+          src: url,
+          alt: props.image.alt ?? '',
+          loading: 'lazy',
+          decoding: 'async',
+        })
+    return h('span', {
+      className: 'dshRemoteLiteChatImageBox',
+      ref: (element: HTMLElement | null) => { boxRef.current = element },
+    }, content)
+  }
+
+
+  function inlineTokens(tokens: readonly InlineToken[], context: {
+    sessionId: string
+    t: (key: string) => string
+  }): unknown[] {
+    return tokens.map((token, index) => {
+      const key = `${index}:${token.kind}`
+      switch (token.kind) {
+        case 'text': return token.text
+        case 'code': return h('code', { key, className: 'dshRemoteLiteMarkdownCode' }, token.text)
+        case 'strong': return h('strong', { key }, ...inlineTokens(token.children, context))
+        case 'em': return h('em', { key }, ...inlineTokens(token.children, context))
+        case 'image':
+          return h(RemoteImage, {
+            key,
+            sessionId: context.sessionId,
+            image: { src: token.src, alt: token.alt },
+            t: context.t,
+          })
+        case 'link': {
+          const external = /^(?:https?:|mailto:|#)/i.test(token.href)
+          if (external) {
+            return h('a', {
+              key,
+              href: token.href,
+              className: 'dshRemoteLiteMarkdownLink',
+              target: token.href.startsWith('#') ? undefined : '_blank',
+              rel: 'noopener noreferrer',
+            }, ...inlineTokens(token.children, context))
+          }
+          const label = token.children.map(child => child.kind === 'text' ? child.text : '').join('') || token.href
+          return h('button', {
+            key,
+            type: 'button',
+            className: 'dshRemoteLiteMarkdownFileLink',
+            title: context.t('download'),
+            onClick: () => { void runtime.downloadFile(context.sessionId, { name: label, path: token.href }) },
+          }, ...inlineTokens(token.children, context), h('span', { className: 'dshRemoteLiteDownloadGlyph', 'aria-hidden': true }, ' ↓'))
+        }
+        default: return null
+      }
+    })
+  }
+
+  function renderMarkdown(text: string, context: {
+    sessionId: string
+    t: (key: string) => string
+  }): unknown[] {
+    return parseMarkdown(text).map((block, index) => {
+      const key = `${index}:${block.kind}`
+      switch (block.kind) {
+        case 'heading': {
+          const tag = `h${Math.min(6, Math.max(1, block.level))}`
+          return h(tag, { key, className: `dshRemoteLiteMarkdownHeading is${block.level}` }, ...inlineTokens(parseInline(block.text), context))
+        }
+        case 'code':
+          return h('pre', { key, className: 'dshRemoteLiteMarkdownPre' },
+            h('code', { className: block.lang === '' ? undefined : `language-${block.lang}` }, block.code))
+        case 'list':
+          return h(block.ordered ? 'ol' : 'ul', { key, className: 'dshRemoteLiteMarkdownList' },
+            ...block.items.map((item, itemIndex) => h('li', { key: itemIndex }, ...inlineTokens(parseInline(item), context))))
+        case 'quote':
+          return h('blockquote', { key, className: 'dshRemoteLiteMarkdownQuote' }, ...inlineTokens(parseInline(block.text), context))
+        case 'hr':
+          return h('hr', { key, className: 'dshRemoteLiteMarkdownHr' })
+        case 'paragraph':
+        default:
+          return h('p', { key, className: 'dshRemoteLiteMarkdownP' }, ...inlineTokens(parseInline(block.text), context))
+      }
+    })
+  }
+
+  function fileButtons(files: readonly LiteChatFile[], sessionId: string, t: (key: string) => string): unknown {
+    if (files.length === 0) return null
+    return h('div', { className: 'dshRemoteLiteChatFiles' },
+      ...files.map(file => h('button', {
+        key: file.path,
+        type: 'button',
+        className: 'dshRemoteLiteChatFile',
+        title: file.path,
+        onClick: () => { void runtime.downloadFile(sessionId, file) },
+      }, h('span', { className: 'dshRemoteLiteDownloadGlyph', 'aria-hidden': true }, '↓'), h('span', null, t('download'), ' ', file.name))))
+  }
+
   function ChatView(props: {
     session: LiteSession
     chat: LiteChatState
@@ -107,8 +263,11 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
     const { chat, lang, t, session } = props
     const [draft, setDraft] = React.useState('')
     const scrollRef = React.useRef<HTMLElement | null>(null)
+    const fileInputRef = React.useRef<HTMLInputElement | null>(null)
     const stick = React.useRef(true)
     const lastMessage = chat.messages[chat.messages.length - 1]
+    const uploading = chat.attachments.some(view => view.status === 'uploading')
+    const attachmentError = chat.attachments.some(view => view.status === 'error')
 
     React.useEffect(() => {
       stick.current = true
@@ -130,13 +289,47 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
 
     const send = async (): Promise<void> => {
       const text = draft.trim()
-      if (text === '' || chat.sending || chat.loading) return
+      if ((text === '' && chat.attachments.length === 0) || chat.sending || chat.loading || uploading || attachmentError) return
       setDraft('')
       try {
         await runtime.sendChat(text)
       } catch {
         setDraft(previous => previous === '' ? text : previous)
       }
+    }
+
+    const addFiles = (files: readonly File[]): void => {
+      if (files.length === 0) return
+      runtime.attachFiles(files)
+    }
+
+    const attachmentStrip = (): unknown => {
+      if (chat.attachments.length === 0) return null
+      return h('div', { className: 'dshRemoteLiteChatAttachments' },
+        ...chat.attachments.map(view => {
+          const percent = view.total !== undefined && view.total > 0 && view.loaded !== undefined
+            ? Math.min(100, Math.round(view.loaded / view.total * 100))
+            : undefined
+          return h('div', {
+            key: view.id,
+            className: `dshRemoteLiteChatAttachment is${capitalize(view.status)}`,
+            title: view.error ?? view.name,
+          },
+            h('span', { className: 'dshRemoteLiteChatAttachmentIcon', 'aria-hidden': true }, view.kind === 'image' ? '▧' : '▤'),
+            h('span', { className: 'dshRemoteLiteChatAttachmentName' }, view.name),
+            view.status === 'uploading'
+              ? h('span', { className: 'dshRemoteLiteChatAttachmentState' }, percent === undefined ? t('loading') : `${percent}%`)
+              : view.status === 'error'
+                ? h('span', { className: 'dshRemoteLiteChatAttachmentState isError' }, view.error ?? t('attachFailed'))
+                : h('span', { className: 'dshRemoteLiteChatAttachmentState isReady' }, '✓'),
+            h('button', {
+              type: 'button',
+              className: 'dshRemoteLiteChatAttachmentRemove',
+              title: t('attachRemove'),
+              'aria-label': t('attachRemove'),
+              onClick: () => runtime.removeAttachment(view.id),
+            }, '×'))
+        }))
     }
 
     const modelSelect = (): unknown => {
@@ -170,6 +363,14 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
         return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isUser${pending ? ' isPending' : ''}` },
           h('div', { className: 'dshRemoteLiteChatBubble' },
             h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
+            (message.images ?? []).filter(image => image.inline !== true).length === 0 ? null : h('div', { className: 'dshRemoteLiteChatImages' },
+              ...(message.images ?? []).filter(image => image.inline !== true).map((image, index) => h(RemoteImage, {
+                key: `${message.key}:${index}`,
+                sessionId: session.id,
+                image,
+                t,
+              }))),
+            fileButtons(message.files ?? [], session.id, t),
             h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
               message.steering === true ? h('span', { className: 'dshRemoteLiteBadge' }, lang === 'zh' ? '引导' : 'Steer') : null,
               h('span', null, pending ? t('chatPending') : message.time === undefined ? '' : formatTime(message.time, lang)))))
@@ -183,16 +384,26 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
               : h('details', { className: 'dshRemoteLiteChatReasoning' },
                 h('summary', null, t('chatReasoning')),
                 h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.reasoning)),
-            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
+            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, ...renderMarkdown(message.text, { sessionId: session.id, t })),
+            (message.images ?? []).filter(image => image.inline !== true).length === 0 ? null : h('div', { className: 'dshRemoteLiteChatImages' },
+              ...(message.images ?? []).filter(image => image.inline !== true).map((image, index) => h(RemoteImage, {
+                key: `${message.key}:${index}`,
+                sessionId: session.id,
+                image,
+                t,
+              }))),
+            fileButtons(message.files ?? [], session.id, t),
             message.interrupted === true ? h('div', { className: 'dshRemoteLiteChatBubbleMeta isError' }, lang === 'zh' ? '已停止' : 'Stopped') : null,
             h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
               message.status === 'running' ? t('chatThinking') : message.time === undefined ? '' : formatTime(message.time, lang))))
       }
       if (message.role === 'tool') {
         const [title, ...rest] = message.text.split('\n')
-        return h('details', { key: message.key, className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
-          h('summary', null, title),
-          h('pre', null, rest.join('\n')))
+        return h('div', { key: message.key, className: 'dshRemoteLiteChatToolWrap' },
+          h('details', { className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
+            h('summary', null, title),
+            h('pre', null, rest.join('\n'))),
+          fileButtons(message.files ?? [], session.id, t))
       }
       if (message.role === 'error') {
         return h('div', { key: message.key, className: 'dshRemoteLiteChatError', role: 'alert' }, message.text)
@@ -254,28 +465,57 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           ? h('div', { className: 'dshRemoteLiteChatTyping' }, h('i', { 'aria-hidden': true }), t('chatThinking'))
           : null),
       h('div', { className: 'dshRemoteLiteChatComposer' },
-        h('textarea', {
-          rows: 2,
-          value: draft,
-          placeholder: t('chatPlaceholder'),
-          'aria-label': t('chatPlaceholder'),
-          disabled: chat.loading,
-          onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
-          onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
-          onKeyDown: (event: KeyboardEvent) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
-            event.preventDefault()
-            void send()
+        h('input', {
+          type: 'file',
+          multiple: true,
+          ref: (element: HTMLInputElement | null) => { fileInputRef.current = element },
+          className: 'dshRemoteLiteChatFileInput',
+          tabIndex: -1,
+          'aria-hidden': true,
+          onChange: (event: Event) => {
+            const input = event.target as HTMLInputElement
+            addFiles(Array.from(input.files ?? []))
+            input.value = ''
           },
         }),
-        h('div', { className: 'dshRemoteLiteChatComposerActions' },
-          h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText')),
-          h('button', {
-            type: 'button',
-            className: 'dshRemoteLiteButton isPrimary',
-            disabled: draft.trim() === '' || chat.sending || chat.loading,
-            onClick: () => { void send() },
-          }, chat.sending ? t('chatPending') : t('chatSend')))))
+        h('div', { className: 'dshRemoteLiteChatComposerBody' },
+          attachmentStrip(),
+          h('textarea', {
+            rows: 2,
+            value: draft,
+            placeholder: t('chatPlaceholder'),
+            'aria-label': t('chatPlaceholder'),
+            disabled: chat.loading,
+            onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
+            onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
+            onPaste: (event: ClipboardEvent) => {
+              const files = Array.from(event.clipboardData?.files ?? [])
+              if (files.length === 0) return
+              event.preventDefault()
+              addFiles(files)
+            },
+            onKeyDown: (event: KeyboardEvent) => {
+              if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+              event.preventDefault()
+              void send()
+            },
+          }),
+          h('div', { className: 'dshRemoteLiteChatComposerActions' },
+            h('div', { className: 'dshRemoteLiteChatComposerMeta' },
+              h('button', {
+                type: 'button',
+                className: 'dshRemoteLiteChatAttachButton',
+                title: t('attachAdd'),
+                disabled: chat.loading || chat.sending,
+                onClick: () => fileInputRef.current?.click(),
+              }, h('span', { 'aria-hidden': true }, '＋'), t('attachAdd')),
+              h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText'))),
+            h('button', {
+              type: 'button',
+              className: 'dshRemoteLiteButton isPrimary',
+              disabled: (draft.trim() === '' && chat.attachments.length === 0) || chat.sending || chat.loading || uploading || attachmentError,
+              onClick: () => { void send() },
+            }, chat.sending ? t('chatPending') : uploading ? t('loading') : t('chatSend'))))))
   }
 
   function HostPicker(props: {
@@ -360,6 +600,8 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
     const query = state.query.trim().toLowerCase()
     const modelQuery = state.modelQuery.trim().toLowerCase()
 
+    const archivedIds = React.useMemo(() => new Set(index.archivedSessionIds ?? []), [index.archivedSessionIds])
+    const activeSessions = React.useMemo(() => sessions.filter(session => !archivedIds.has(session.id)), [sessions, archivedIds])
     const workspaceTitle = React.useMemo(() => {
       const map = new Map<string, string>()
       for (const workspace of workspaces) map.set(workspace.workspaceId, workspace.title || workspace.path)
@@ -378,7 +620,7 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
       const workspaceSessionIds = selected === undefined
         ? undefined
         : new Set(workspaces.find(workspace => workspace.workspaceId === selected)?.sessionIds ?? [])
-      return sessions
+      return activeSessions
         .filter(session => workspaceSessionIds === undefined || workspaceSessionIds.has(session.id))
         .filter(session => {
           if (query === '') return true
@@ -391,7 +633,7 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
             || model.toLowerCase().includes(query)
         })
         .sort((left, right) => right.updatedAt - left.updatedAt)
-    }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models])
+    }, [activeSessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models])
 
     const selectedSession = state.selectedSessionId === undefined
       ? undefined
@@ -586,7 +828,7 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           h('p', { className: 'dshRemoteLiteMuted' }, t('detailsHint')),
           h('dl', { className: 'dshRemoteLiteFacts' },
             h('div', null, h('dt', null, t('workspace')), h('dd', null, remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'))),
-            h('div', null, h('dt', null, t('sessionCount', { count: sessions.length })), h('dd', null, stats.savedAt === 0 ? t('cacheNever') : t('cacheLastSync', { time: formatTime(stats.savedAt, lang) }))),
+            h('div', null, h('dt', null, t('sessionCount', { count: activeSessions.length })), h('dd', null, stats.savedAt === 0 ? t('cacheNever') : t('cacheLastSync', { time: formatTime(stats.savedAt, lang) }))),
             h('div', null, h('dt', null, t('model')), h('dd', null, modelCount === 0 ? t('noModels') : `${modelCount}`))),
           remote ? null : h('p', { className: 'dshRemoteLiteNotice' }, t('localOnlyNotice')))
       }
@@ -708,7 +950,7 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
         },
           h('span', { className: 'dshRemoteLiteRailGlyph' }, '◈'),
           h('span', { className: 'dshRemoteLiteRailText' }, t('allSessions')),
-          h('span', { className: 'dshRemoteLiteRailCount' }, String(sessions.length))),
+          h('span', { className: 'dshRemoteLiteRailCount' }, String(activeSessions.length))),
         ...filteredWorkspaces.map(workspace => h('button', {
           key: workspace.workspaceId,
           type: 'button',
@@ -820,7 +1062,7 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           }, '×')),
         h('div', { className: 'dshRemoteLiteTabs', role: 'tablist' },
           tabButton('workspaces', t('tabsWorkspaces'), workspaces.length),
-          tabButton('sessions', t('tabsSessions'), sessions.length),
+          tabButton('sessions', t('tabsSessions'), activeSessions.length),
           tabButton('models', t('tabsModels'), modelCount))),
       body,
       footer,
@@ -831,6 +1073,10 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
   }
 
   return { Panel, Icon, ToastHost }
+}
+
+function capitalize(value: string): string {
+  return value === '' ? value : value[0]?.toUpperCase() + value.slice(1)
 }
 
 function fill(template: string, vars?: Record<string, string | number>): string {
@@ -1081,7 +1327,7 @@ export const LITE_CSS = `
 .dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
 .dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
 .dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
-.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.dshRemoteLiteChatComposerActions{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:8px;width:100%}
 .dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
 .dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
 .dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
@@ -1100,8 +1346,52 @@ export const LITE_CSS = `
 .dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 .dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
 
+
+.dshRemoteLiteChatFileInput{display:none}
+.dshRemoteLiteChatComposerBody{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:7px}
+.dshRemoteLiteChatAttachments{display:flex;flex-wrap:wrap;gap:5px}
+.dshRemoteLiteChatAttachment{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 5px 3px 7px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer2);color:var(--rl-secondary);font-size:11px}
+.dshRemoteLiteChatAttachment.isError{border-color:color-mix(in srgb,var(--rl-error) 35%,transparent);color:var(--rl-error)}
+.dshRemoteLiteChatAttachmentIcon{color:var(--rl-tertiary)}
+.dshRemoteLiteChatAttachmentName{min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshRemoteLiteChatAttachmentState{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
+.dshRemoteLiteChatAttachmentState.isError{color:var(--rl-error)}
+.dshRemoteLiteChatAttachmentState.isReady{color:var(--rl-success)}
+.dshRemoteLiteChatAttachmentRemove{display:inline-grid;place-items:center;width:18px;height:18px;border:0;border-radius:50%;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1;cursor:pointer;opacity:.65}
+.dshRemoteLiteChatAttachmentRemove:hover{opacity:1;background:var(--rl-hover)}
+.dshRemoteLiteChatComposerMeta{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.dshRemoteLiteChatAttachButton{display:inline-flex;align-items:center;gap:4px;min-height:27px;padding:0 9px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
+.dshRemoteLiteChatAttachButton:hover{background:var(--rl-hover);color:var(--rl-text)}
+.dshRemoteLiteChatAttachButton:disabled{opacity:.5;cursor:default}
+.dshRemoteLiteChatFiles{display:flex;flex-wrap:wrap;gap:5px}
+.dshRemoteLiteChatFile{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-height:25px;padding:0 8px;border:1px solid var(--rl-border);border-radius:6px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshRemoteLiteChatFile:hover{border-color:color-mix(in srgb,var(--rl-brand) 32%,var(--rl-border));color:var(--rl-text)}
+.dshRemoteLiteDownloadGlyph{color:var(--rl-brand);font-weight:700}
+.dshRemoteLiteChatImageBox{display:inline-block;max-width:100%;min-width:80px;min-height:44px;vertical-align:top}.dshRemoteLiteChatImages{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;margin:3px 0}
+.dshRemoteLiteChatImage{display:block;max-width:100%;max-height:320px;width:auto;height:auto;border-radius:8px;border:1px solid var(--rl-border-soft);object-fit:contain;background:var(--rl-layer2)}
+.dshRemoteLiteChatImageFallback{display:flex;align-items:center;justify-content:center;min-height:80px;padding:10px;border:1px dashed var(--rl-border);border-radius:8px;background:var(--rl-layer2);color:var(--rl-tertiary);font-size:11px;text-align:center}
+.dshRemoteLiteChatImageFallback.isPending{animation:dshRemoteLitePulse 1.2s ease-in-out infinite}
+.dshRemoteLiteChatToolWrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+.dshRemoteLiteChatComposer>.dshRemoteLiteChatComposerBody>textarea{width:100%}
+.dshRemoteLiteMarkdownP{margin:0 0 8px;white-space:pre-wrap}
+.dshRemoteLiteMarkdownP:last-child{margin-bottom:0}
+.dshRemoteLiteMarkdownHeading{margin:10px 0 6px;font-weight:650;line-height:1.35}
+.dshRemoteLiteMarkdownHeading.is1{font-size:18px}
+.dshRemoteLiteMarkdownHeading.is2{font-size:16px}
+.dshRemoteLiteMarkdownHeading.is3{font-size:14px}
+.dshRemoteLiteMarkdownHeading.is4,.dshRemoteLiteMarkdownHeading.is5,.dshRemoteLiteMarkdownHeading.is6{font-size:13px}
+.dshRemoteLiteMarkdownHeading:first-child{margin-top:0}
+.dshRemoteLiteMarkdownPre{margin:7px 0;padding:9px 10px;max-height:360px;overflow:auto;border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer3) 50%,var(--rl-bg));font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;tab-size:2}
+.dshRemoteLiteMarkdownCode{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--rl-layer3) 75%,transparent);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
+.dshRemoteLiteMarkdownList{margin:5px 0 8px;padding-left:20px}
+.dshRemoteLiteMarkdownList li{margin:2px 0;white-space:pre-wrap}
+.dshRemoteLiteMarkdownQuote{margin:7px 0;padding:4px 10px;border-left:3px solid color-mix(in srgb,var(--rl-brand) 45%,transparent);color:var(--rl-secondary);white-space:pre-wrap}
+.dshRemoteLiteMarkdownHr{margin:10px 0;border:0;border-top:1px solid var(--rl-border-soft)}
+.dshRemoteLiteMarkdownLink{color:var(--rl-brand);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+.dshRemoteLiteMarkdownFileLink{display:inline-flex;align-items:center;gap:2px;padding:0;border:0;background:transparent;color:var(--rl-brand);font:inherit;font-size:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer;overflow-wrap:anywhere}
+
 @media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatComposerMeta{gap:5px}.dshRemoteLiteChatHint{display:none}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 .dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 @media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 `

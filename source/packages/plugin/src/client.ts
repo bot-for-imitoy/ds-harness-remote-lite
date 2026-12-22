@@ -137,6 +137,8 @@ window.__ModuleLoader__.load({
       'connection', 'slots', 'locale', 'workspaces', 'sessions',
       // Remote Lite reads the shared model catalog and caches workspace files.
       'remote', 'remote.models', 'remote.session', 'remote.workspaceFiles',
+      // Attachments use the official composer draft/upload path.
+      'conversation', 'fileUpload',
     ]
 
     function RemoteModeAction(props: {
@@ -498,6 +500,7 @@ window.__ModuleLoader__.load({
         control,
         openRemote,
         isHostcTunnel,
+        getConversation: () => ctx.get('conversation') as never,
         portal,
       }, clientModuleId)
       ctx.effect(() => () => remoteLite.dispose(), 'ds-harness-remote: lite runtime')

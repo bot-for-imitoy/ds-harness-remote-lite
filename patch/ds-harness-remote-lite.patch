@@ -35,7 +35,7 @@ index 0540570..9a69862 100644
    relayUploadTooLarge: 'Файл перевищує поточний ліміт завантаження ({size}). Через Relay і TURN ліміт становить 20 МіБ на файл або 100 МіБ, якщо з’єднання підтримує ліміт передплати.',
    serverSavedLive: 'Адресу сервера збережено й застосовано.',
 diff --git a/packages/plugin/src/client.ts b/packages/plugin/src/client.ts
-index fad98a3..ef9a69a 100644
+index fad98a3..8df74c6 100644
 --- a/packages/plugin/src/client.ts
 +++ b/packages/plugin/src/client.ts
 @@ -28,6 +28,8 @@ import type {
@@ -47,16 +47,18 @@ index fad98a3..ef9a69a 100644
  import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
  import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-route-client.js'
  import { DEFAULT_SIDEBAR_ENTRY, type SidebarEntryStyle } from './sidebar-entry.js'
-@@ -133,6 +135,8 @@ window.__ModuleLoader__.load({
+@@ -133,6 +135,10 @@ window.__ModuleLoader__.load({
      const RemoteSessionHeaderAction = createRemoteSessionHeaderAction(React, portal)
      const inject = [
        'connection', 'slots', 'locale', 'workspaces', 'sessions',
 +      // Remote Lite reads the shared model catalog and caches workspace files.
 +      'remote', 'remote.models', 'remote.session', 'remote.workspaceFiles',
++      // Attachments use the official composer draft/upload path.
++      'conversation', 'fileUpload',
      ]
  
      function RemoteModeAction(props: {
-@@ -477,10 +481,62 @@ window.__ModuleLoader__.load({
+@@ -477,10 +483,63 @@ window.__ModuleLoader__.load({
        })
        ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
        ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
@@ -78,6 +80,7 @@ index fad98a3..ef9a69a 100644
 +        control,
 +        openRemote,
 +        isHostcTunnel,
++        getConversation: () => ctx.get('conversation') as never,
 +        portal,
 +      }, clientModuleId)
 +      ctx.effect(() => () => remoteLite.dispose(), 'ds-harness-remote: lite runtime')
@@ -121,7 +124,7 @@ index fad98a3..ef9a69a 100644
        })
        ctx.inject(['uiConversation', 'sidebarRight'], previewContext => {
          const conversation = previewContext.get<MessageFileConversation>('uiConversation')
-@@ -678,6 +734,7 @@ window.__ModuleLoader__.load({
+@@ -678,6 +737,7 @@ window.__ModuleLoader__.load({
            preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
            sidebarEntry,
            portal,
@@ -131,10 +134,10 @@ index fad98a3..ef9a69a 100644
        // rc.1 Plugins-page configuration surfaces. `plugins.item` is reserved
 diff --git a/packages/plugin/src/client/lite/app.ts b/packages/plugin/src/client/lite/app.ts
 new file mode 100644
-index 0000000..74d301a
+index 0000000..454b055
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/app.ts
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1406 @@
 +/**
 + * Remote Lite page and its global toast seat.
 + *
@@ -147,6 +150,8 @@ index 0000000..74d301a
 +  formatBytes,
 +  formatRelative,
 +  formatTime,
++  type LiteChatFile,
++  type LiteChatImage,
 +  type LiteChatMessage,
 +  type LiteChatState,
 +  type LitePendingModel,
@@ -156,6 +161,7 @@ index 0000000..74d301a
 +  type RemoteLiteRuntime,
 +} from './runtime.js'
 +import type { LiteDetail, LiteModelCatalog, LiteSession, LiteWorkspace } from './cache.js'
++import { parseInline, parseMarkdown, type InlineToken } from './markdown.js'
 +
 +type ReactLike = {
 +  createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -231,6 +237,159 @@ index 0000000..74d301a
 +  }
 +
 +
++
++  function RemoteImage(props: {
++    sessionId: string
++    image: LiteChatImage
++    t: (key: string) => string
++  }): unknown {
++    const direct = props.image.src !== undefined && /^(?:https?:|data:|blob:)/i.test(props.image.src)
++    const attachmentId = props.image.attachment !== null && typeof props.image.attachment === 'object'
++      && typeof (props.image.attachment as { attachmentId?: unknown }).attachmentId === 'string'
++      ? (props.image.attachment as { attachmentId: string }).attachmentId
++      : ''
++    const [visible, setVisible] = React.useState(false)
++    const [url, setUrl] = React.useState<string | undefined>(undefined)
++    const [failed, setFailed] = React.useState(false)
++    const boxRef = React.useRef<HTMLElement | null>(null)
++
++    React.useEffect(() => {
++      setVisible(false)
++      const element = boxRef.current
++      if (element === null) return
++      if (typeof IntersectionObserver === 'undefined') {
++        setVisible(true)
++        return
++      }
++      const observer = new IntersectionObserver(entries => {
++        if (!entries.some(entry => entry.isIntersecting)) return
++        setVisible(true)
++        observer.disconnect()
++      }, { rootMargin: '240px 0px' })
++      observer.observe(element)
++      return () => observer.disconnect()
++    }, [props.sessionId, props.image.src, attachmentId])
++
++    React.useEffect(() => {
++      if (!visible) return
++      if (direct) {
++        setUrl(props.image.src)
++        setFailed(false)
++        return
++      }
++      let cancelled = false
++      const controller = new AbortController()
++      setUrl(undefined)
++      setFailed(false)
++      runtime.prioritizeImage(props.sessionId, props.image)
++      void runtime.resolveImage(props.sessionId, props.image, controller.signal).then(
++        resolved => { if (!cancelled) setUrl(resolved) },
++        () => { if (!cancelled) setFailed(true) },
++      )
++      return () => { cancelled = true; controller.abort() }
++    }, [visible, props.sessionId, props.image.src, attachmentId])
++
++    const content = failed
++      ? h('span', { className: 'dshRemoteLiteChatImageFallback isFailed' }, props.image.alt ?? props.t('imageUnavailable'))
++      : url === undefined
++        ? h('span', { className: 'dshRemoteLiteChatImageFallback isPending' }, visible ? props.t('imageLoading') : (props.image.alt ?? 'image'))
++        : h('img', {
++          className: 'dshRemoteLiteChatImage',
++          src: url,
++          alt: props.image.alt ?? '',
++          loading: 'lazy',
++          decoding: 'async',
++        })
++    return h('span', {
++      className: 'dshRemoteLiteChatImageBox',
++      ref: (element: HTMLElement | null) => { boxRef.current = element },
++    }, content)
++  }
++
++
++  function inlineTokens(tokens: readonly InlineToken[], context: {
++    sessionId: string
++    t: (key: string) => string
++  }): unknown[] {
++    return tokens.map((token, index) => {
++      const key = `${index}:${token.kind}`
++      switch (token.kind) {
++        case 'text': return token.text
++        case 'code': return h('code', { key, className: 'dshRemoteLiteMarkdownCode' }, token.text)
++        case 'strong': return h('strong', { key }, ...inlineTokens(token.children, context))
++        case 'em': return h('em', { key }, ...inlineTokens(token.children, context))
++        case 'image':
++          return h(RemoteImage, {
++            key,
++            sessionId: context.sessionId,
++            image: { src: token.src, alt: token.alt },
++            t: context.t,
++          })
++        case 'link': {
++          const external = /^(?:https?:|mailto:|#)/i.test(token.href)
++          if (external) {
++            return h('a', {
++              key,
++              href: token.href,
++              className: 'dshRemoteLiteMarkdownLink',
++              target: token.href.startsWith('#') ? undefined : '_blank',
++              rel: 'noopener noreferrer',
++            }, ...inlineTokens(token.children, context))
++          }
++          const label = token.children.map(child => child.kind === 'text' ? child.text : '').join('') || token.href
++          return h('button', {
++            key,
++            type: 'button',
++            className: 'dshRemoteLiteMarkdownFileLink',
++            title: context.t('download'),
++            onClick: () => { void runtime.downloadFile(context.sessionId, { name: label, path: token.href }) },
++          }, ...inlineTokens(token.children, context), h('span', { className: 'dshRemoteLiteDownloadGlyph', 'aria-hidden': true }, ' ↓'))
++        }
++        default: return null
++      }
++    })
++  }
++
++  function renderMarkdown(text: string, context: {
++    sessionId: string
++    t: (key: string) => string
++  }): unknown[] {
++    return parseMarkdown(text).map((block, index) => {
++      const key = `${index}:${block.kind}`
++      switch (block.kind) {
++        case 'heading': {
++          const tag = `h${Math.min(6, Math.max(1, block.level))}`
++          return h(tag, { key, className: `dshRemoteLiteMarkdownHeading is${block.level}` }, ...inlineTokens(parseInline(block.text), context))
++        }
++        case 'code':
++          return h('pre', { key, className: 'dshRemoteLiteMarkdownPre' },
++            h('code', { className: block.lang === '' ? undefined : `language-${block.lang}` }, block.code))
++        case 'list':
++          return h(block.ordered ? 'ol' : 'ul', { key, className: 'dshRemoteLiteMarkdownList' },
++            ...block.items.map((item, itemIndex) => h('li', { key: itemIndex }, ...inlineTokens(parseInline(item), context))))
++        case 'quote':
++          return h('blockquote', { key, className: 'dshRemoteLiteMarkdownQuote' }, ...inlineTokens(parseInline(block.text), context))
++        case 'hr':
++          return h('hr', { key, className: 'dshRemoteLiteMarkdownHr' })
++        case 'paragraph':
++        default:
++          return h('p', { key, className: 'dshRemoteLiteMarkdownP' }, ...inlineTokens(parseInline(block.text), context))
++      }
++    })
++  }
++
++  function fileButtons(files: readonly LiteChatFile[], sessionId: string, t: (key: string) => string): unknown {
++    if (files.length === 0) return null
++    return h('div', { className: 'dshRemoteLiteChatFiles' },
++      ...files.map(file => h('button', {
++        key: file.path,
++        type: 'button',
++        className: 'dshRemoteLiteChatFile',
++        title: file.path,
++        onClick: () => { void runtime.downloadFile(sessionId, file) },
++      }, h('span', { className: 'dshRemoteLiteDownloadGlyph', 'aria-hidden': true }, '↓'), h('span', null, t('download'), ' ', file.name))))
++  }
++
 +  function ChatView(props: {
 +    session: LiteSession
 +    chat: LiteChatState
@@ -244,8 +403,11 @@ index 0000000..74d301a
 +    const { chat, lang, t, session } = props
 +    const [draft, setDraft] = React.useState('')
 +    const scrollRef = React.useRef<HTMLElement | null>(null)
++    const fileInputRef = React.useRef<HTMLInputElement | null>(null)
 +    const stick = React.useRef(true)
 +    const lastMessage = chat.messages[chat.messages.length - 1]
++    const uploading = chat.attachments.some(view => view.status === 'uploading')
++    const attachmentError = chat.attachments.some(view => view.status === 'error')
 +
 +    React.useEffect(() => {
 +      stick.current = true
@@ -267,13 +429,47 @@ index 0000000..74d301a
 +
 +    const send = async (): Promise<void> => {
 +      const text = draft.trim()
-+      if (text === '' || chat.sending || chat.loading) return
++      if ((text === '' && chat.attachments.length === 0) || chat.sending || chat.loading || uploading || attachmentError) return
 +      setDraft('')
 +      try {
 +        await runtime.sendChat(text)
 +      } catch {
 +        setDraft(previous => previous === '' ? text : previous)
 +      }
++    }
++
++    const addFiles = (files: readonly File[]): void => {
++      if (files.length === 0) return
++      runtime.attachFiles(files)
++    }
++
++    const attachmentStrip = (): unknown => {
++      if (chat.attachments.length === 0) return null
++      return h('div', { className: 'dshRemoteLiteChatAttachments' },
++        ...chat.attachments.map(view => {
++          const percent = view.total !== undefined && view.total > 0 && view.loaded !== undefined
++            ? Math.min(100, Math.round(view.loaded / view.total * 100))
++            : undefined
++          return h('div', {
++            key: view.id,
++            className: `dshRemoteLiteChatAttachment is${capitalize(view.status)}`,
++            title: view.error ?? view.name,
++          },
++            h('span', { className: 'dshRemoteLiteChatAttachmentIcon', 'aria-hidden': true }, view.kind === 'image' ? '▧' : '▤'),
++            h('span', { className: 'dshRemoteLiteChatAttachmentName' }, view.name),
++            view.status === 'uploading'
++              ? h('span', { className: 'dshRemoteLiteChatAttachmentState' }, percent === undefined ? t('loading') : `${percent}%`)
++              : view.status === 'error'
++                ? h('span', { className: 'dshRemoteLiteChatAttachmentState isError' }, view.error ?? t('attachFailed'))
++                : h('span', { className: 'dshRemoteLiteChatAttachmentState isReady' }, '✓'),
++            h('button', {
++              type: 'button',
++              className: 'dshRemoteLiteChatAttachmentRemove',
++              title: t('attachRemove'),
++              'aria-label': t('attachRemove'),
++              onClick: () => runtime.removeAttachment(view.id),
++            }, '×'))
++        }))
 +    }
 +
 +    const modelSelect = (): unknown => {
@@ -307,6 +503,14 @@ index 0000000..74d301a
 +        return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isUser${pending ? ' isPending' : ''}` },
 +          h('div', { className: 'dshRemoteLiteChatBubble' },
 +            h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
++            (message.images ?? []).filter(image => image.inline !== true).length === 0 ? null : h('div', { className: 'dshRemoteLiteChatImages' },
++              ...(message.images ?? []).filter(image => image.inline !== true).map((image, index) => h(RemoteImage, {
++                key: `${message.key}:${index}`,
++                sessionId: session.id,
++                image,
++                t,
++              }))),
++            fileButtons(message.files ?? [], session.id, t),
 +            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
 +              message.steering === true ? h('span', { className: 'dshRemoteLiteBadge' }, lang === 'zh' ? '引导' : 'Steer') : null,
 +              h('span', null, pending ? t('chatPending') : message.time === undefined ? '' : formatTime(message.time, lang)))))
@@ -320,16 +524,26 @@ index 0000000..74d301a
 +              : h('details', { className: 'dshRemoteLiteChatReasoning' },
 +                h('summary', null, t('chatReasoning')),
 +                h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.reasoning)),
-+            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
++            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, ...renderMarkdown(message.text, { sessionId: session.id, t })),
++            (message.images ?? []).filter(image => image.inline !== true).length === 0 ? null : h('div', { className: 'dshRemoteLiteChatImages' },
++              ...(message.images ?? []).filter(image => image.inline !== true).map((image, index) => h(RemoteImage, {
++                key: `${message.key}:${index}`,
++                sessionId: session.id,
++                image,
++                t,
++              }))),
++            fileButtons(message.files ?? [], session.id, t),
 +            message.interrupted === true ? h('div', { className: 'dshRemoteLiteChatBubbleMeta isError' }, lang === 'zh' ? '已停止' : 'Stopped') : null,
 +            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
 +              message.status === 'running' ? t('chatThinking') : message.time === undefined ? '' : formatTime(message.time, lang))))
 +      }
 +      if (message.role === 'tool') {
 +        const [title, ...rest] = message.text.split('\n')
-+        return h('details', { key: message.key, className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
-+          h('summary', null, title),
-+          h('pre', null, rest.join('\n')))
++        return h('div', { key: message.key, className: 'dshRemoteLiteChatToolWrap' },
++          h('details', { className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
++            h('summary', null, title),
++            h('pre', null, rest.join('\n'))),
++          fileButtons(message.files ?? [], session.id, t))
 +      }
 +      if (message.role === 'error') {
 +        return h('div', { key: message.key, className: 'dshRemoteLiteChatError', role: 'alert' }, message.text)
@@ -391,28 +605,57 @@ index 0000000..74d301a
 +          ? h('div', { className: 'dshRemoteLiteChatTyping' }, h('i', { 'aria-hidden': true }), t('chatThinking'))
 +          : null),
 +      h('div', { className: 'dshRemoteLiteChatComposer' },
-+        h('textarea', {
-+          rows: 2,
-+          value: draft,
-+          placeholder: t('chatPlaceholder'),
-+          'aria-label': t('chatPlaceholder'),
-+          disabled: chat.loading,
-+          onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
-+          onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
-+          onKeyDown: (event: KeyboardEvent) => {
-+            if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
-+            event.preventDefault()
-+            void send()
++        h('input', {
++          type: 'file',
++          multiple: true,
++          ref: (element: HTMLInputElement | null) => { fileInputRef.current = element },
++          className: 'dshRemoteLiteChatFileInput',
++          tabIndex: -1,
++          'aria-hidden': true,
++          onChange: (event: Event) => {
++            const input = event.target as HTMLInputElement
++            addFiles(Array.from(input.files ?? []))
++            input.value = ''
 +          },
 +        }),
-+        h('div', { className: 'dshRemoteLiteChatComposerActions' },
-+          h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText')),
-+          h('button', {
-+            type: 'button',
-+            className: 'dshRemoteLiteButton isPrimary',
-+            disabled: draft.trim() === '' || chat.sending || chat.loading,
-+            onClick: () => { void send() },
-+          }, chat.sending ? t('chatPending') : t('chatSend')))))
++        h('div', { className: 'dshRemoteLiteChatComposerBody' },
++          attachmentStrip(),
++          h('textarea', {
++            rows: 2,
++            value: draft,
++            placeholder: t('chatPlaceholder'),
++            'aria-label': t('chatPlaceholder'),
++            disabled: chat.loading,
++            onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
++            onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
++            onPaste: (event: ClipboardEvent) => {
++              const files = Array.from(event.clipboardData?.files ?? [])
++              if (files.length === 0) return
++              event.preventDefault()
++              addFiles(files)
++            },
++            onKeyDown: (event: KeyboardEvent) => {
++              if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
++              event.preventDefault()
++              void send()
++            },
++          }),
++          h('div', { className: 'dshRemoteLiteChatComposerActions' },
++            h('div', { className: 'dshRemoteLiteChatComposerMeta' },
++              h('button', {
++                type: 'button',
++                className: 'dshRemoteLiteChatAttachButton',
++                title: t('attachAdd'),
++                disabled: chat.loading || chat.sending,
++                onClick: () => fileInputRef.current?.click(),
++              }, h('span', { 'aria-hidden': true }, '＋'), t('attachAdd')),
++              h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText'))),
++            h('button', {
++              type: 'button',
++              className: 'dshRemoteLiteButton isPrimary',
++              disabled: (draft.trim() === '' && chat.attachments.length === 0) || chat.sending || chat.loading || uploading || attachmentError,
++              onClick: () => { void send() },
++            }, chat.sending ? t('chatPending') : uploading ? t('loading') : t('chatSend'))))))
 +  }
 +
 +  function HostPicker(props: {
@@ -497,6 +740,8 @@ index 0000000..74d301a
 +    const query = state.query.trim().toLowerCase()
 +    const modelQuery = state.modelQuery.trim().toLowerCase()
 +
++    const archivedIds = React.useMemo(() => new Set(index.archivedSessionIds ?? []), [index.archivedSessionIds])
++    const activeSessions = React.useMemo(() => sessions.filter(session => !archivedIds.has(session.id)), [sessions, archivedIds])
 +    const workspaceTitle = React.useMemo(() => {
 +      const map = new Map<string, string>()
 +      for (const workspace of workspaces) map.set(workspace.workspaceId, workspace.title || workspace.path)
@@ -515,7 +760,7 @@ index 0000000..74d301a
 +      const workspaceSessionIds = selected === undefined
 +        ? undefined
 +        : new Set(workspaces.find(workspace => workspace.workspaceId === selected)?.sessionIds ?? [])
-+      return sessions
++      return activeSessions
 +        .filter(session => workspaceSessionIds === undefined || workspaceSessionIds.has(session.id))
 +        .filter(session => {
 +          if (query === '') return true
@@ -528,7 +773,7 @@ index 0000000..74d301a
 +            || model.toLowerCase().includes(query)
 +        })
 +        .sort((left, right) => right.updatedAt - left.updatedAt)
-+    }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models])
++    }, [activeSessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models])
 +
 +    const selectedSession = state.selectedSessionId === undefined
 +      ? undefined
@@ -723,7 +968,7 @@ index 0000000..74d301a
 +          h('p', { className: 'dshRemoteLiteMuted' }, t('detailsHint')),
 +          h('dl', { className: 'dshRemoteLiteFacts' },
 +            h('div', null, h('dt', null, t('workspace')), h('dd', null, remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'))),
-+            h('div', null, h('dt', null, t('sessionCount', { count: sessions.length })), h('dd', null, stats.savedAt === 0 ? t('cacheNever') : t('cacheLastSync', { time: formatTime(stats.savedAt, lang) }))),
++            h('div', null, h('dt', null, t('sessionCount', { count: activeSessions.length })), h('dd', null, stats.savedAt === 0 ? t('cacheNever') : t('cacheLastSync', { time: formatTime(stats.savedAt, lang) }))),
 +            h('div', null, h('dt', null, t('model')), h('dd', null, modelCount === 0 ? t('noModels') : `${modelCount}`))),
 +          remote ? null : h('p', { className: 'dshRemoteLiteNotice' }, t('localOnlyNotice')))
 +      }
@@ -845,7 +1090,7 @@ index 0000000..74d301a
 +        },
 +          h('span', { className: 'dshRemoteLiteRailGlyph' }, '◈'),
 +          h('span', { className: 'dshRemoteLiteRailText' }, t('allSessions')),
-+          h('span', { className: 'dshRemoteLiteRailCount' }, String(sessions.length))),
++          h('span', { className: 'dshRemoteLiteRailCount' }, String(activeSessions.length))),
 +        ...filteredWorkspaces.map(workspace => h('button', {
 +          key: workspace.workspaceId,
 +          type: 'button',
@@ -957,7 +1202,7 @@ index 0000000..74d301a
 +          }, '×')),
 +        h('div', { className: 'dshRemoteLiteTabs', role: 'tablist' },
 +          tabButton('workspaces', t('tabsWorkspaces'), workspaces.length),
-+          tabButton('sessions', t('tabsSessions'), sessions.length),
++          tabButton('sessions', t('tabsSessions'), activeSessions.length),
 +          tabButton('models', t('tabsModels'), modelCount))),
 +      body,
 +      footer,
@@ -968,6 +1213,10 @@ index 0000000..74d301a
 +  }
 +
 +  return { Panel, Icon, ToastHost }
++}
++
++function capitalize(value: string): string {
++  return value === '' ? value : value[0]?.toUpperCase() + value.slice(1)
 +}
 +
 +function fill(template: string, vars?: Record<string, string | number>): string {
@@ -1218,7 +1467,7 @@ index 0000000..74d301a
 +.dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
 +.dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
 +.dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
-+.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
++.dshRemoteLiteChatComposerActions{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:8px;width:100%}
 +.dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
 +.dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
 +.dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
@@ -1237,8 +1486,52 @@ index 0000000..74d301a
 +.dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 +.dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
 +
++
++.dshRemoteLiteChatFileInput{display:none}
++.dshRemoteLiteChatComposerBody{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:7px}
++.dshRemoteLiteChatAttachments{display:flex;flex-wrap:wrap;gap:5px}
++.dshRemoteLiteChatAttachment{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 5px 3px 7px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer2);color:var(--rl-secondary);font-size:11px}
++.dshRemoteLiteChatAttachment.isError{border-color:color-mix(in srgb,var(--rl-error) 35%,transparent);color:var(--rl-error)}
++.dshRemoteLiteChatAttachmentIcon{color:var(--rl-tertiary)}
++.dshRemoteLiteChatAttachmentName{min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.dshRemoteLiteChatAttachmentState{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
++.dshRemoteLiteChatAttachmentState.isError{color:var(--rl-error)}
++.dshRemoteLiteChatAttachmentState.isReady{color:var(--rl-success)}
++.dshRemoteLiteChatAttachmentRemove{display:inline-grid;place-items:center;width:18px;height:18px;border:0;border-radius:50%;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1;cursor:pointer;opacity:.65}
++.dshRemoteLiteChatAttachmentRemove:hover{opacity:1;background:var(--rl-hover)}
++.dshRemoteLiteChatComposerMeta{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
++.dshRemoteLiteChatAttachButton{display:inline-flex;align-items:center;gap:4px;min-height:27px;padding:0 9px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
++.dshRemoteLiteChatAttachButton:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteChatAttachButton:disabled{opacity:.5;cursor:default}
++.dshRemoteLiteChatFiles{display:flex;flex-wrap:wrap;gap:5px}
++.dshRemoteLiteChatFile{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-height:25px;padding:0 8px;border:1px solid var(--rl-border);border-radius:6px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.dshRemoteLiteChatFile:hover{border-color:color-mix(in srgb,var(--rl-brand) 32%,var(--rl-border));color:var(--rl-text)}
++.dshRemoteLiteDownloadGlyph{color:var(--rl-brand);font-weight:700}
++.dshRemoteLiteChatImageBox{display:inline-block;max-width:100%;min-width:80px;min-height:44px;vertical-align:top}.dshRemoteLiteChatImages{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;margin:3px 0}
++.dshRemoteLiteChatImage{display:block;max-width:100%;max-height:320px;width:auto;height:auto;border-radius:8px;border:1px solid var(--rl-border-soft);object-fit:contain;background:var(--rl-layer2)}
++.dshRemoteLiteChatImageFallback{display:flex;align-items:center;justify-content:center;min-height:80px;padding:10px;border:1px dashed var(--rl-border);border-radius:8px;background:var(--rl-layer2);color:var(--rl-tertiary);font-size:11px;text-align:center}
++.dshRemoteLiteChatImageFallback.isPending{animation:dshRemoteLitePulse 1.2s ease-in-out infinite}
++.dshRemoteLiteChatToolWrap{display:flex;flex-direction:column;gap:4px;min-width:0}
++.dshRemoteLiteChatComposer>.dshRemoteLiteChatComposerBody>textarea{width:100%}
++.dshRemoteLiteMarkdownP{margin:0 0 8px;white-space:pre-wrap}
++.dshRemoteLiteMarkdownP:last-child{margin-bottom:0}
++.dshRemoteLiteMarkdownHeading{margin:10px 0 6px;font-weight:650;line-height:1.35}
++.dshRemoteLiteMarkdownHeading.is1{font-size:18px}
++.dshRemoteLiteMarkdownHeading.is2{font-size:16px}
++.dshRemoteLiteMarkdownHeading.is3{font-size:14px}
++.dshRemoteLiteMarkdownHeading.is4,.dshRemoteLiteMarkdownHeading.is5,.dshRemoteLiteMarkdownHeading.is6{font-size:13px}
++.dshRemoteLiteMarkdownHeading:first-child{margin-top:0}
++.dshRemoteLiteMarkdownPre{margin:7px 0;padding:9px 10px;max-height:360px;overflow:auto;border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer3) 50%,var(--rl-bg));font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;tab-size:2}
++.dshRemoteLiteMarkdownCode{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--rl-layer3) 75%,transparent);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
++.dshRemoteLiteMarkdownList{margin:5px 0 8px;padding-left:20px}
++.dshRemoteLiteMarkdownList li{margin:2px 0;white-space:pre-wrap}
++.dshRemoteLiteMarkdownQuote{margin:7px 0;padding:4px 10px;border-left:3px solid color-mix(in srgb,var(--rl-brand) 45%,transparent);color:var(--rl-secondary);white-space:pre-wrap}
++.dshRemoteLiteMarkdownHr{margin:10px 0;border:0;border-top:1px solid var(--rl-border-soft)}
++.dshRemoteLiteMarkdownLink{color:var(--rl-brand);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
++.dshRemoteLiteMarkdownFileLink{display:inline-flex;align-items:center;gap:2px;padding:0;border:0;background:transparent;color:var(--rl-brand);font:inherit;font-size:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer;overflow-wrap:anywhere}
++
 +@media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
++@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatComposerMeta{gap:5px}.dshRemoteLiteChatHint{display:none}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 +.dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 +@media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 +`
@@ -1814,21 +2107,38 @@ index 0000000..2d1f167
 +}
 diff --git a/packages/plugin/src/client/lite/chat.ts b/packages/plugin/src/client/lite/chat.ts
 new file mode 100644
-index 0000000..444b71c
+index 0000000..05c82ad
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/chat.ts
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,279 @@
 +/**
 + * Basic transcript projection for Remote Lite.
 + *
 + * The official Web Chat owns rich Markdown, tool cards, approvals and file
 + * actions. This module deliberately reduces the Chat target snapshot to the
-+ * few rows a remote user needs for a basic conversation: human input, assistant
-+ * text/reasoning, tool status and terminal errors. It never copies session
-+ * state; every row is derived from the live Chat snapshot on each publish.
++ * rows a remote user needs for a basic conversation and collects only the
++ * file/image references those rows must resolve locally. It never copies
++ * session state; every row is derived from the live Chat snapshot on publish.
 + */
 +
++import { messageFilePath } from '../../message-file-attachment.js'
++
 +export type LiteChatRole = 'user' | 'assistant' | 'tool' | 'error' | 'system'
++
++export interface LiteChatFile {
++  readonly name: string
++  readonly path: string
++}
++
++export interface LiteChatImage {
++  /** Inline Markdown source or an attachment descriptor. */
++  readonly src?: string
++  readonly alt?: string
++  /** Markdown images render in place; this flag keeps them out of the gallery. */
++  readonly inline?: boolean
++  /** Present when the image is a message attachment read through the Session face. */
++  readonly attachment?: unknown
++}
 +
 +export interface LiteChatMessage {
 +  readonly key: string
@@ -1839,6 +2149,8 @@ index 0000000..444b71c
 +  readonly status?: string
 +  readonly interrupted?: boolean
 +  readonly steering?: boolean
++  readonly files?: readonly LiteChatFile[]
++  readonly images?: readonly LiteChatImage[]
 +}
 +
 +interface ChatSnapshotLike {
@@ -1851,7 +2163,6 @@ index 0000000..444b71c
 +  readonly kind?: unknown
 +  readonly data?: unknown
 +  readonly visibility?: unknown
-+  readonly anchorSeq?: unknown
 +}
 +
 +function record(value: unknown): Record<string, unknown> | undefined {
@@ -1862,10 +2173,28 @@ index 0000000..444b71c
 +  return typeof value === 'string' ? value : ''
 +}
 +
-+/** Flatten the text blocks of a user/tool content array, keeping attachment placeholders. */
-+export function contentText(content: unknown): string {
-+  if (!Array.isArray(content)) return ''
++function unique<T>(items: readonly T[], key: (item: T) => string): T[] {
++  const seen = new Set<string>()
++  const result: T[] = []
++  for (const item of items) {
++    const id = key(item)
++    if (seen.has(id)) continue
++    seen.add(id)
++    result.push(item)
++  }
++  return result
++}
++
++/** Flatten text blocks while collecting durable file and image attachments. */
++export function contentAssets(content: unknown): {
++  text: string
++  files: LiteChatFile[]
++  images: LiteChatImage[]
++} {
 +  const parts: string[] = []
++  const files: LiteChatFile[] = []
++  const images: LiteChatImage[] = []
++  if (!Array.isArray(content)) return { text: '', files, images }
 +  for (const block of content) {
 +    const item = record(block)
 +    if (item === undefined) continue
@@ -1876,35 +2205,95 @@ index 0000000..444b71c
 +      continue
 +    }
 +    if (type === 'image') {
++      const attachment = item.attachment
++      images.push({ attachment, alt: textOf(item.alt) || textOf(item.name) || 'image' })
 +      parts.push('[图片]')
 +      continue
 +    }
 +    if (type === 'file') {
 +      const attachment = record(item.attachment)
-+      const name = textOf(attachment?.name) || textOf(item.name)
++      const name = textOf(attachment?.name) || textOf(item.name) || 'file'
++      const attachmentId = textOf(attachment?.attachmentId)
++      if (attachmentId !== '') {
++        const path = messageFilePath({ attachmentId, name, bytes: 0 })
++        files.push({ name, path })
++      }
 +      parts.push(name === '' ? '[文件]' : `[文件: ${name}]`)
 +      continue
 +    }
 +    if (type !== '') parts.push(`[${type}]`)
 +  }
-+  return parts.join('\n').trim()
++  return { text: parts.join('\n').trim(), files: unique(files, file => file.path), images }
++}
++
++function imageKey(image: LiteChatImage): string {
++  if (image.src !== undefined) return image.src
++  const attachment = record(image.attachment)
++  return textOf(attachment?.attachmentId) || String(image.attachment)
++}
++
++export function contentText(content: unknown): string {
++  return contentAssets(content).text
++}
++
++function markdownImages(text: string): LiteChatImage[] {
++  const images: LiteChatImage[] = []
++  const pattern = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
++  let match: RegExpExecArray | null
++  while ((match = pattern.exec(text)) !== null) {
++    const src = match[2]
++    if (src === undefined || src === '') continue
++    images.push({ src, alt: match[1] ?? '', inline: true })
++  }
++  return images
++}
++
++/** Recursively collect path-shaped strings from a tool's JSON arguments. */
++function toolFiles(root: Record<string, unknown>): LiteChatFile[] {
++  const call = record(root.call)
++  const argsRaw = textOf(call?.argsRaw) || textOf(root.argsRaw)
++  if (argsRaw === '') return []
++  let args: unknown
++  try { args = JSON.parse(argsRaw) as unknown } catch { return [] }
++  const files: LiteChatFile[] = []
++  const visit = (value: unknown, key: string, depth: number): void => {
++    if (depth > 5 || files.length >= 8) return
++    if (typeof value === 'string') {
++      if (!/^(?:\/|[A-Za-z]:[\\/]|\.\.?\/)/.test(value) || value.length > 2048) return
++      if (!/(?:path|file|target|source|output|input|document|image|artifact)/i.test(key)) return
++      files.push({ name: value.slice(Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\')) + 1), path: value })
++      return
++    }
++    if (Array.isArray(value)) {
++      for (const entry of value) visit(entry, key, depth + 1)
++      return
++    }
++    const item = record(value)
++    if (item === undefined) return
++    for (const [childKey, child] of Object.entries(item)) visit(child, childKey, depth + 1)
++  }
++  visit(args, 'args', 0)
++  return unique(files, file => file.path)
 +}
 +
 +function toolMessage(node: ChatNodeLike, data: Record<string, unknown>): LiteChatMessage | undefined {
 +  const root = record(data.root)
 +  if (root === undefined) return undefined
 +  const name = textOf(root.name) || textOf(root.toolName) || '工具'
-+  const result = contentText(root.content)
++  const result = contentAssets(root.content)
 +  const args = textOf(root.argsRaw)
 +  const running = textOf(root.kind) !== 'tool-result'
 +  const title = running ? `工具 · ${name}（运行中）` : `工具 · ${name}`
-+  const body = result !== '' ? result : args !== '' ? args : running ? '正在执行…' : '已完成'
++  const body = result.text !== '' ? result.text : args !== '' ? args : running ? '正在执行…' : '已完成'
++  const files = unique([...result.files, ...toolFiles(root)], file => file.path)
 +  return {
 +    key: textOf(node.key) || `tool:${name}`,
 +    role: 'tool',
 +    text: `${title}\n${body}`,
++    ...(files.length === 0 ? {} : { files }),
++    ...(result.images.length === 0 ? {} : { images: result.images }),
 +    ...(typeof root.time === 'number' ? { time: root.time } : {}),
-+    ...(typeof root.isError === 'boolean' && root.isError ? { status: 'error' } : {}),
++    ...(root.isError === true ? { status: 'error' } : {}),
 +  }
 +}
 +
@@ -1926,13 +2315,15 @@ index 0000000..444b71c
 +    switch (kind) {
 +      case 'user':
 +      case 'steering': {
-+        const text = contentText(data.content)
-+        if (text === '') continue
++        const content = contentAssets(data.content)
++        if (content.text === '' && content.files.length === 0 && content.images.length === 0) continue
 +        messages.push({
 +          key,
 +          role: 'user',
-+          text,
++          text: content.text,
 +          ...(time === undefined ? {} : { time }),
++          ...(content.files.length === 0 ? {} : { files: content.files }),
++          ...(content.images.length === 0 ? {} : { images: content.images }),
 +          ...(kind === 'steering' ? { steering: true } : {}),
 +        })
 +        break
@@ -1941,14 +2332,22 @@ index 0000000..444b71c
 +        const blocks = Array.isArray(data.blocks) ? data.blocks : []
 +        const textParts: string[] = []
 +        const reasoningParts: string[] = []
++        const files: LiteChatFile[] = []
++        const images: LiteChatImage[] = []
 +        for (const block of blocks) {
 +          const item = record(block)
-+          if (item?.kind === 'text') textParts.push(textOf(item.text))
-+          else if (item?.kind === 'reasoning') reasoningParts.push(textOf(item.text))
++          if (item?.kind === 'text') {
++            const text = textOf(item.text)
++            if (text !== '') {
++              textParts.push(text)
++              images.push(...markdownImages(text))
++            }
++          } else if (item?.kind === 'reasoning') reasoningParts.push(textOf(item.text))
++          else if (item?.kind === 'image') images.push({ attachment: item.attachment, alt: 'image' })
 +        }
 +        const text = textParts.join('\n').trim()
 +        const reasoning = reasoningParts.join('\n').trim()
-+        if (text === '' && reasoning === '') continue
++        if (text === '' && reasoning === '' && files.length === 0 && images.length === 0) continue
 +        messages.push({
 +          key,
 +          role: 'assistant',
@@ -1957,6 +2356,8 @@ index 0000000..444b71c
 +          ...(time === undefined ? {} : { time }),
 +          ...(textOf(data.status) === '' ? {} : { status: textOf(data.status) }),
 +          ...(data.interrupted === true ? { interrupted: true } : {}),
++          ...(files.length === 0 ? {} : { files }),
++          ...(images.length === 0 ? {} : { images: unique(images, imageKey) }),
 +        })
 +        break
 +      }
@@ -1983,16 +2384,18 @@ index 0000000..444b71c
 +
 +export function resultErrorMessage(result: unknown): string | undefined {
 +  const value = record(result)
-+  if (value === undefined || value.ok !== false) return undefined
++  if (value === undefined) return undefined
++  if (value.kind === 'error') return textOf(value.text) || '请求失败'
++  if (value.ok !== false) return undefined
 +  const error = record(value.error)
 +  return textOf(error?.message) || textOf(value.message) || '请求失败'
 +}
 diff --git a/packages/plugin/src/client/lite/file-cache.ts b/packages/plugin/src/client/lite/file-cache.ts
 new file mode 100644
-index 0000000..1052e07
+index 0000000..9122963
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/file-cache.ts
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,340 @@
 +/**
 + * Local copies of remote workspace files used by the deliverables menu and
 + * attachment previews. A cached file opens without a round trip; a missing
@@ -2151,6 +2554,41 @@ index 0000000..1052e07
 +    return promise
 +  }
 +
++  /**
++   * Cache bytes that do not come from `workspaceFiles` (for example a Session
++   * image attachment read through `session.readAttachment`). The loader is
++   * shared with an in-flight request; the bytes still go through the same
++   * IndexedDB store, size cap and LRU eviction as workspace files.
++   */
++  async ensureBytes(
++    hostKey: string,
++    sessionId: string,
++    path: string,
++    loader: (signal: AbortSignal) => Promise<{ data: unknown; contentType?: string; version?: number }>,
++    signal?: AbortSignal,
++  ): Promise<CachedFile> {
++    const key = fileKey(hostKey, sessionId, path)
++    const memory = this.memory.get(key)
++    if (memory !== undefined) return memory
++    const stored = await this.load(hostKey, sessionId, path)
++    if (stored !== undefined) return stored
++    const existing = this.inflight.get(key)
++    if (existing !== undefined) return existing
++    const controller = new AbortController()
++    const abort = (): void => controller.abort(signal?.reason)
++    if (signal?.aborted === true) abort()
++    else signal?.addEventListener('abort', abort, { once: true })
++    const promise = this.fetchBytes(hostKey, sessionId, path, loader, controller.signal)
++      .finally(() => {
++        signal?.removeEventListener('abort', abort)
++        this.inflight.delete(key)
++        this.revision.emit()
++      })
++    this.inflight.set(key, promise)
++    this.revision.emit()
++    return promise
++  }
++
 +  /** Remove a cached copy (the UI does not expose this yet, tests use it). */
 +  async forget(hostKey: string, sessionId: string, path: string): Promise<void> {
 +    const key = fileKey(hostKey, sessionId, path)
@@ -2220,6 +2658,35 @@ index 0000000..1052e07
 +      version: typeof value.version === 'number' ? value.version : 0,
 +      bytes: buffer.byteLength,
 +      contentType: contentTypeOf(path),
++      data: buffer,
++      fetchedAt: Date.now(),
++    }
++    this.memory.set(fileKey(hostKey, sessionId, path), file)
++    this.revision.emit()
++    await this.evict()
++    const db = await this.database()
++    await liteIdbPut(db, STORE, fileKey(hostKey, sessionId, path), file)
++    return file
++  }
++
++  private async fetchBytes(
++    hostKey: string,
++    sessionId: string,
++    path: string,
++    loader: (signal: AbortSignal) => Promise<{ data: unknown; contentType?: string; version?: number }>,
++    signal: AbortSignal,
++  ): Promise<CachedFile> {
++    const value = await loader(signal)
++    if (signal.aborted) throw new DOMException('The image read was cancelled.', 'AbortError')
++    const buffer = toArrayBuffer(value.data)
++    if (buffer === undefined) throw new Error('The Host returned no bytes.')
++    if (buffer.byteLength > MAX_FILE_BYTES) throw new Error('The file exceeds the 32 MiB local cache limit.')
++    const file: CachedFile = {
++      sessionId,
++      path,
++      version: typeof value.version === 'number' ? value.version : 0,
++      bytes: buffer.byteLength,
++      contentType: value.contentType ?? contentTypeOf(path),
 +      data: buffer,
 +      fetchedAt: Date.now(),
 +    }
@@ -2308,12 +2775,214 @@ index 0000000..fa86d4f
 +    },
 +  }
 +}
+diff --git a/packages/plugin/src/client/lite/markdown.ts b/packages/plugin/src/client/lite/markdown.ts
+new file mode 100644
+index 0000000..f56eda2
+--- /dev/null
++++ b/packages/plugin/src/client/lite/markdown.ts
+@@ -0,0 +1,196 @@
++/**
++ * Small, dependency-free Markdown parser for Remote Lite.
++ *
++ * Rendering happens entirely in the browser: the Host only supplies message
++ * text. The parser returns an inert tree (no HTML strings) so React owns
++ * escaping. It covers the constructs chat answers use most: paragraphs,
++ * headings, fenced/indented code, inline code, emphasis, links, images, lists,
++ * quotes and horizontal rules.
++ */
++
++export type MarkdownBlock =
++  | { readonly kind: 'paragraph'; readonly text: string }
++  | { readonly kind: 'heading'; readonly level: number; readonly text: string }
++  | { readonly kind: 'code'; readonly lang: string; readonly code: string }
++  | { readonly kind: 'list'; readonly ordered: boolean; readonly items: readonly string[] }
++  | { readonly kind: 'quote'; readonly text: string }
++  | { readonly kind: 'hr' }
++
++export type InlineToken =
++  | { readonly kind: 'text'; readonly text: string }
++  | { readonly kind: 'code'; readonly text: string }
++  | { readonly kind: 'strong'; readonly children: readonly InlineToken[] }
++  | { readonly kind: 'em'; readonly children: readonly InlineToken[] }
++  | { readonly kind: 'link'; readonly href: string; readonly children: readonly InlineToken[] }
++  | { readonly kind: 'image'; readonly src: string; readonly alt: string }
++
++const BLOCK_START = /^(?:#{1,6}\s|```|~~~|>\s?|[-*+]\s|\d+[.)]\s|(?:---+|___+|\*\*\*+)\s*$)/
++
++function isBlockStart(line: string): boolean {
++  return BLOCK_START.test(line)
++}
++
++/** Parse block-level Markdown into a plain, serializable tree. */
++export function parseMarkdown(input: string): MarkdownBlock[] {
++  const lines = input.replace(/\r\n?/g, '\n').split('\n')
++  const blocks: MarkdownBlock[] = []
++  let index = 0
++  while (index < lines.length) {
++    const line = lines[index] ?? ''
++    if (line.trim() === '') { index += 1; continue }
++
++    const fence = /^(```+|~~~+)\s*([^\s`]*)\s*$/.exec(line)
++    if (fence !== null) {
++      const marker = fence[1] ?? '```'
++      const lang = fence[2] ?? ''
++      const code: string[] = []
++      index += 1
++      while (index < lines.length && !(lines[index] ?? '').startsWith(marker)) {
++        code.push(lines[index] ?? '')
++        index += 1
++      }
++      if (index < lines.length) index += 1
++      blocks.push({ kind: 'code', lang, code: code.join('\n') })
++      continue
++    }
++
++    const heading = /^(#{1,6})\s+(.*)$/.exec(line)
++    if (heading !== null) {
++      blocks.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: heading[2] ?? '' })
++      index += 1
++      continue
++    }
++
++    if (/^(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
++      blocks.push({ kind: 'hr' })
++      index += 1
++      continue
++    }
++
++    if (/^>\s?/.test(line)) {
++      const quote: string[] = []
++      while (index < lines.length && /^>\s?/.test(lines[index] ?? '')) {
++        quote.push((lines[index] ?? '').replace(/^>\s?/, ''))
++        index += 1
++      }
++      blocks.push({ kind: 'quote', text: quote.join('\n') })
++      continue
++    }
++
++    const listItem = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(line)
++    if (listItem !== null) {
++      const ordered = /\d/.test(listItem[1] ?? '')
++      const items: string[] = []
++      while (index < lines.length) {
++        const item = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(lines[index] ?? '')
++        if (item === null) break
++        items.push(item[2] ?? '')
++        index += 1
++      }
++      blocks.push({ kind: 'list', ordered, items })
++      continue
++    }
++
++    const paragraph: string[] = []
++    while (index < lines.length) {
++      const next = lines[index] ?? ''
++      if (next.trim() === '' || (paragraph.length > 0 && isBlockStart(next))) break
++      paragraph.push(next)
++      index += 1
++    }
++    if (paragraph.length > 0) blocks.push({ kind: 'paragraph', text: paragraph.join('\n') })
++  }
++  return blocks
++}
++
++/** Parse inline Markdown. Unmatched markers stay literal text. */
++export function parseInline(input: string): InlineToken[] {
++  const tokens: InlineToken[] = []
++  let text = ''
++  const flush = (): void => {
++    if (text !== '') {
++      tokens.push({ kind: 'text', text })
++      text = ''
++    }
++  }
++  for (let index = 0; index < input.length;) {
++    const char = input[index] ?? ''
++    if (char === '`') {
++      const end = input.indexOf('`', index + 1)
++      if (end > index + 1) {
++        flush()
++        tokens.push({ kind: 'code', text: input.slice(index + 1, end) })
++        index = end + 1
++        continue
++      }
++    }
++    if (char === '!' && input[index + 1] === '[') {
++      const image = parseLinkLike(input, index + 1)
++      if (image !== undefined) {
++        flush()
++        tokens.push({ kind: 'image', src: image.href, alt: image.label })
++        index = image.end
++        continue
++      }
++    }
++    if (char === '[') {
++      const link = parseLinkLike(input, index)
++      if (link !== undefined) {
++        flush()
++        tokens.push({ kind: 'link', href: link.href, children: parseInline(link.label) })
++        index = link.end
++        continue
++      }
++    }
++    if ((char === '*' || char === '_') && input[index + 1] === char) {
++      const marker = `${char}${char}`
++      const end = input.indexOf(marker, index + 2)
++      if (end > index + 2) {
++        flush()
++        const inner = input.slice(index + 2, end)
++        tokens.push(inner === '' ? { kind: 'text', text: inner } : { kind: 'strong', children: parseInline(inner) })
++        index = end + 2
++        continue
++      }
++    }
++    if (char === '*' || char === '_') {
++      const end = input.indexOf(char, index + 1)
++      if (end > index + 1) {
++        const inner = input.slice(index + 1, end)
++        if (inner.trim() !== '' && !/^\s|\s$/.test(inner)) {
++          flush()
++          tokens.push({ kind: 'em', children: parseInline(inner) })
++          index = end + 1
++          continue
++        }
++      }
++    }
++    text += char
++    index += 1
++  }
++  flush()
++  return tokens
++}
++
++function parseLinkLike(input: string, start: number): { label: string; href: string; end: number } | undefined {
++  const labelEnd = findClosing(input, start + 1, '[', ']')
++  if (labelEnd === -1 || input[labelEnd + 1] !== '(') return undefined
++  const hrefEnd = findClosing(input, labelEnd + 2, '(', ')')
++  if (hrefEnd === -1) return undefined
++  const href = input.slice(labelEnd + 2, hrefEnd).trim().replace(/^<|>$/g, '')
++  if (href === '') return undefined
++  return { label: input.slice(start + 1, labelEnd), href, end: hrefEnd + 1 }
++}
++
++function findClosing(input: string, from: number, open: string, close: string): number {
++  let depth = 1
++  for (let index = from; index < input.length; index += 1) {
++    const char = input[index]
++    if (char === open) depth += 1
++    else if (char === close) {
++      depth -= 1
++      if (depth === 0) return index
++    }
++  }
++  return -1
++}
 diff --git a/packages/plugin/src/client/lite/runtime.ts b/packages/plugin/src/client/lite/runtime.ts
 new file mode 100644
-index 0000000..4db3d84
+index 0000000..7753b73
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/runtime.ts
-@@ -0,0 +1,1525 @@
+@@ -0,0 +1,1870 @@
 +/**
 + * Remote Lite runtime: one cache, one idle pump and one selection model shared
 + * by the page and the deliverables menu.
@@ -2337,8 +3006,8 @@ index 0000000..4db3d84
 +  type RemoteStatusLike,
 +} from './cache.js'
 +import { CacheScheduler } from './scheduler.js'
-+import { fileNameOf, LiteFileCache } from './file-cache.js'
-+import { extractChatMessages, resultErrorMessage, type LiteChatMessage } from './chat.js'
++import { fileNameOf, LiteFileCache, type CachedFile } from './file-cache.js'
++import { extractChatMessages, resultErrorMessage, type LiteChatFile, type LiteChatImage, type LiteChatMessage } from './chat.js'
 +import { messageFileAttachment, messageFilePath } from '../../message-file-attachment.js'
 +import { openListedSession } from '../task-notifications.js'
 +
@@ -2388,12 +3057,23 @@ index 0000000..4db3d84
 +  readonly time: number
 +}
 +
++export interface LiteAttachmentView {
++  readonly id: string
++  readonly name: string
++  readonly kind: 'file' | 'image'
++  readonly status: 'uploading' | 'ready' | 'error'
++  readonly loaded?: number
++  readonly total?: number
++  readonly error?: string
++}
++
 +export interface LiteChatState {
 +  readonly sessionId: string
 +  readonly loading: boolean
 +  readonly error?: string
 +  readonly messages: readonly LiteChatMessage[]
 +  readonly pending: readonly LitePendingUser[]
++  readonly attachments: readonly LiteAttachmentView[]
 +  readonly running: boolean
 +  readonly blank: boolean
 +  readonly hasMore: boolean
@@ -2442,6 +3122,8 @@ index 0000000..4db3d84
 +  /** Opens the original Remote popup for login, pairing and authorization. */
 +  readonly openRemote?: () => void
 +  readonly isHostcTunnel?: boolean
++  /** Official Conversation draft/upload facade, used for client attachments. */
++  readonly getConversation?: () => ConversationLike | undefined
 +  readonly portal?: unknown
 +}
 +
@@ -2453,6 +3135,34 @@ index 0000000..4db3d84
 +  readonly workspaceFiles?: {
 +    readBytes(sessionId: string, path: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
 +  }
++}
++
++export interface ConversationDraftLike {
++  readonly id: string
++  readonly kind: 'file' | 'image'
++  readonly name?: string
++  readonly file?: File
++}
++
++interface UploadStateLike {
++  readonly status?: unknown
++  readonly loaded?: unknown
++  readonly total?: unknown
++  readonly message?: unknown
++}
++
++export interface ConversationLike {
++  createDrafts?(sessionId: string, files: readonly File[], uploadImages: boolean): readonly ConversationDraftLike[]
++  sendSession?(
++    session: unknown,
++    text: string,
++    attachmentIds: readonly string[],
++    mode: 'queue' | 'steer',
++    signal?: AbortSignal,
++  ): Promise<{ readonly kind?: unknown; readonly text?: unknown }>
++  releaseDraftAttachment?(id: string): void
++  releaseDraftAttachments?(drafts: readonly unknown[]): void
++  readonly fileUploads?: SnapshotSource<Record<string, UploadStateLike>>
 +}
 +
 +export interface UiWorkspaceLike {
@@ -2524,6 +3234,9 @@ index 0000000..4db3d84
 +  private chatUnsubscribe: (() => void) | undefined
 +  private chatSessionUnsubscribe: (() => void) | undefined
 +  private chatPendingSequence = 0
++  private readonly chatDrafts = new Map<string, ConversationDraftLike>()
++  private uploadTimer: ReturnType<typeof setInterval> | undefined
++  private readonly imageUrls = new Map<string, string>()
 +  private state: LiteUiState
 +  private readonly sessionsByHost = new Map<string, LiteSession[]>()
 +  private readonly workspacesByHost = new Map<string, LiteWorkspace[]>()
@@ -2836,6 +3549,7 @@ index 0000000..4db3d84
 +      loading: true,
 +      messages: [],
 +      pending: [],
++      attachments: [],
 +      running: false,
 +      blank: false,
 +      hasMore: false,
@@ -2913,7 +3627,7 @@ index 0000000..4db3d84
 +    const messages = extractChatMessages(snapshot)
 +    const pending = current.pending.filter(item => !messages.some(message =>
 +      message.role === 'user'
-+      && message.text.trim() === item.text.trim()
++      && (message.text.trim() === item.text.trim() || message.text.includes(item.text))
 +      && (message.time === undefined || message.time >= item.time - 5_000)))
 +    const openError = session.openError?.message
 +    this.patch({
@@ -2931,32 +3645,180 @@ index 0000000..4db3d84
 +    })
 +  }
 +
-+  /** Send plain text to the open Session. The bubble paints before the Host answers. */
++  /** A visible image asks for its bytes at the head of the idle queue. */
++  prioritizeImage(sessionId: string, image: LiteChatImage): void {
++    const hostKey = this.state.hostKey
++    if (image.src !== undefined && /^(?:https?:|data:|blob:)/i.test(image.src)) return
++    if (image.src !== undefined) {
++      const parsed = imagePathOf(image.src, sessionId)
++      if (parsed === undefined) return
++      if (this.files.peek(hostKey, parsed.sessionId, parsed.path) !== undefined) return
++      this.enqueueFile(hostKey, parsed.sessionId, parsed.path, 0)
++      return
++    }
++    const attachment = isRecord(image.attachment) ? image.attachment : undefined
++    const attachmentId = textValue(attachment?.attachmentId)
++    if (attachmentId === '') return
++    const path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`
++    if (this.files.peek(hostKey, sessionId, path) !== undefined) return
++    const id = `image-attachment:${hostKey}:${sessionId}:${attachmentId}`
++    if (this.scheduler.has(id)) return
++    this.scheduler.enqueue({
++      id,
++      priority: 0,
++      label: `image ${attachmentId.slice(0, 12)}`,
++      run: signal => this.files.ensureBytes(
++        hostKey,
++        sessionId,
++        path,
++        async () => this.readAttachmentBytes(sessionId, image.attachment),
++        signal,
++      ),
++    })
++  }
++
++  /** Add browser files to the open Session through the official upload facade. */
++  attachFiles(files: readonly File[]): void {
++    const current = this.state.chat
++    const reference = this.chatRef
++    const conversation = this.deps.getConversation?.()
++    if (current === undefined || reference === undefined || files.length === 0) return
++    if (conversation?.createDrafts === undefined) {
++      this.toast(this.text('attachUnavailable'), 'error')
++      return
++    }
++    try {
++      const drafts = conversation.createDrafts(current.sessionId, files, true)
++      for (const draft of drafts) this.chatDrafts.set(draft.id, draft)
++      this.refreshAttachmentViews()
++      this.watchUploads()
++    } catch (error) {
++      this.toast(`${this.text('attachFailed')} ${errorMessage(error)}`.trim(), 'error')
++    }
++  }
++
++  removeAttachment(id: string): void {
++    this.deps.getConversation?.()?.releaseDraftAttachment?.(id)
++    this.chatDrafts.delete(id)
++    this.refreshAttachmentViews()
++  }
++
++  private watchUploads(): void {
++    if (this.uploadTimer !== undefined) return
++    this.uploadTimer = setInterval(() => {
++      this.refreshAttachmentViews()
++      if (this.chatDrafts.size === 0 || this.attachmentsSettled()) this.stopUploadWatch()
++    }, 250)
++  }
++
++  private stopUploadWatch(): void {
++    if (this.uploadTimer === undefined) return
++    clearInterval(this.uploadTimer)
++    this.uploadTimer = undefined
++  }
++
++  private attachmentsSettled(): boolean {
++    const current = this.state.chat
++    return current === undefined || current.attachments.every(view => view.status !== 'uploading')
++  }
++
++  private refreshAttachmentViews(): void {
++    const current = this.state.chat
++    const conversation = this.deps.getConversation?.()
++    if (current === undefined) return
++    const uploads = conversation?.fileUploads?.getSnapshot() ?? {}
++    const views: LiteAttachmentView[] = []
++    for (const draft of this.chatDrafts.values()) {
++      const upload = uploads[draft.id]
++      const status = textValue(upload?.status)
++      const name = draft.name ?? draft.file?.name ?? (draft.kind === 'image' ? 'image' : 'file')
++      if (status === 'ready') {
++        views.push({ id: draft.id, name, kind: draft.kind, status: 'ready' })
++      } else if (status === 'error') {
++        views.push({
++          id: draft.id,
++          name,
++          kind: draft.kind,
++          status: 'error',
++          error: textValue(upload?.message) || this.text('attachFailed'),
++        })
++      } else {
++        views.push({
++          id: draft.id,
++          name,
++          kind: draft.kind,
++          status: 'uploading',
++          ...(typeof upload?.loaded === 'number' ? { loaded: upload.loaded } : {}),
++          ...(typeof upload?.total === 'number' ? { total: upload.total } : {}),
++        })
++      }
++    }
++    this.patch({ chat: { ...current, attachments: views } })
++  }
++
++  private clearAttachments(release: boolean): void {
++    const conversation = this.deps.getConversation?.()
++    for (const draft of this.chatDrafts.values()) {
++      if (!release) continue
++      try { conversation?.releaseDraftAttachment?.(draft.id) } catch { /* already settled */ }
++    }
++    this.chatDrafts.clear()
++    this.stopUploadWatch()
++    const current = this.state.chat
++    if (current !== undefined) this.patch({ chat: { ...current, attachments: [] } })
++  }
++
++  /** Send text and pending attachments to the open Session. */
 +  async sendChat(text: string): Promise<void> {
 +    const value = text.trim()
 +    const reference = this.chatRef
 +    const current = this.state.chat
-+    if (value === '' || reference === undefined || current === undefined) return
-+    if (this.deps.isHostcTunnel === true) {
-+      // A hostc page is the Host's own Web UI; the original Remote channel is not
-+      // the carrier there, but the local Session prompt still goes through the
-+      // official gateway. Keep it enabled unless the binding is absent.
++    if ((value === '' && (current?.attachments.length ?? 0) === 0) || reference === undefined || current === undefined) return
++    if (current.attachments.some(view => view.status === 'uploading')) {
++      this.toast(this.text('attachUploading'), 'info')
++      return
 +    }
++    if (current.attachments.some(view => view.status === 'error')) {
++      this.toast(this.text('attachFailed'), 'error')
++      return
++    }
++    const attachmentNames = current.attachments.map(view => view.name).join(', ')
 +    const pending: LitePendingUser = {
 +      id: ++this.chatPendingSequence,
-+      text: value,
++      text: value || `[${attachmentNames}]`,
 +      time: Date.now(),
 +    }
 +    this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: true } })
 +    try {
-+      const prompt = reference.binding.session.prompt
-+      if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
-+      const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
-+      const failure = resultErrorMessage(result)
-+      if (failure !== undefined) throw new Error(failure)
++      if (current.attachments.length > 0) {
++        const conversation = this.deps.getConversation?.()
++        if (conversation?.sendSession === undefined) throw new Error(this.text('attachUnavailable'))
++        const outcome = await conversation.sendSession(
++          reference.binding.session,
++          value,
++          current.attachments.map(view => view.id),
++          'queue',
++        )
++        if (outcome?.kind === 'error') throw new Error(textValue(outcome.text) || this.text('chatSendFailed'))
++        this.chatDrafts.clear()
++        this.stopUploadWatch()
++        const latest = this.state.chat
++        if (latest !== undefined) this.patch({ chat: { ...latest, attachments: [] } })
++      } else {
++        const prompt = reference.binding.session.prompt
++        if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
++        const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
++        const failure = resultErrorMessage(result)
++        if (failure !== undefined) throw new Error(failure)
++      }
 +      const latest = this.state.chat
 +      if (latest !== undefined) this.patch({ chat: { ...latest, sending: false } })
 +      this.syncChat()
++      setTimeout(() => {
++        const currentChat = this.state.chat
++        if (currentChat === undefined) return
++        this.patch({ chat: { ...currentChat, pending: currentChat.pending.filter(item => item.id !== pending.id) } })
++      }, 5_000)
 +    } catch (error) {
 +      const latest = this.state.chat
 +      if (latest !== undefined) {
@@ -2972,6 +3834,101 @@ index 0000000..4db3d84
 +      throw error
 +    }
 +  }
++
++  /** Download one remote artifact into the browser's local file cache. */
++  async downloadFile(sessionId: string, file: LiteChatFile): Promise<void> {
++    const path = localPathOf(file.path)
++    if (path === undefined) {
++      this.toast(this.text('downloadUnavailable'), 'error')
++      return
++    }
++    try {
++      this.toast(this.text('downloadStarted'), 'info')
++      const cached = await this.files.ensure(this.state.hostKey, sessionId, path, () => this.deps.remote()?.workspaceFiles)
++      this.files.download(cached)
++      this.toast(this.text('downloadDone'), 'success')
++    } catch (error) {
++      this.toast(`${this.text('downloadFailed')} ${errorMessage(error)}`.trim(), 'error')
++    }
++  }
++
++  /** Resolve a chat image to a blob URL backed by the local byte cache. */
++  async resolveImage(sessionId: string, image: LiteChatImage, signal?: AbortSignal): Promise<string | undefined> {
++    if (image.src !== undefined) {
++      const src = image.src
++      if (/^(?:https?:|data:|blob:)/i.test(src)) return src
++      const parsed = imagePathOf(src, sessionId)
++      if (parsed === undefined) return undefined
++      const key = imageUrlKey(this.state.hostKey, parsed.sessionId, parsed.path)
++      const existing = this.imageUrls.get(key)
++      if (existing !== undefined) return existing
++      const file = await this.files.ensure(
++        this.state.hostKey,
++        parsed.sessionId,
++        parsed.path,
++        () => this.deps.remote()?.workspaceFiles,
++        signal,
++      )
++      return this.imageUrlFor(key, file)
++    }
++    if (image.attachment !== undefined) {
++      const attachment = isRecord(image.attachment) ? image.attachment : undefined
++      const attachmentId = textValue(attachment?.attachmentId)
++      if (attachmentId === '') return undefined
++      const key = imageUrlKey(this.state.hostKey, sessionId, `attachment:${attachmentId}`)
++      const existing = this.imageUrls.get(key)
++      if (existing !== undefined) return existing
++      const path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`
++      const file = await this.files.ensureBytes(
++        this.state.hostKey,
++        sessionId,
++        path,
++        async () => this.readAttachmentBytes(sessionId, image.attachment),
++        signal,
++      )
++      return this.imageUrlFor(key, file)
++    }
++    return undefined
++  }
++
++  private imageUrlFor(key: string, file: CachedFile): string {
++    const existing = this.imageUrls.get(key)
++    if (existing !== undefined) return existing
++    const url = URL.createObjectURL(this.files.blob(file))
++    this.imageUrls.set(key, url)
++    return url
++  }
++
++  private async readAttachmentBytes(
++    sessionId: string,
++    attachment: unknown,
++  ): Promise<{ data: unknown; contentType?: string; version?: number }> {
++    const reference = this.chatRef
++    const read = reference?.binding.session.readAttachment
++    if (reference === undefined || reference.binding.session === undefined || read === undefined
++      || reference.binding.session.sessionId !== sessionId) {
++      throw new Error(this.text('imageUnavailable'))
++    }
++    const result = await read.call(reference.binding.session, attachment)
++    if (result === undefined || result === null) throw new Error(this.text('imageUnavailable'))
++    if (typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
++      const failure = resultErrorMessage(result)
++      throw new Error(failure ?? this.text('imageUnavailable'))
++    }
++    const value = (typeof result === 'object' && (result as { ok?: unknown }).ok === true
++      ? (result as { value?: unknown }).value
++      : result) as { data?: unknown; attachment?: Record<string, unknown> }
++    const valueRecord = isRecord(value) ? value : undefined
++    const attachmentRecord = isRecord(attachment) ? attachment : undefined
++    const mediaType = textValue(valueRecord?.attachment && isRecord(valueRecord.attachment)
++      ? valueRecord.attachment.mediaType
++      : undefined) || textValue(attachmentRecord?.mediaType)
++    return {
++      data: valueRecord?.data ?? value,
++      ...(mediaType === '' ? {} : { contentType: mediaType }),
++    }
++  }
++
 +
 +  async stopChat(): Promise<void> {
 +    const reference = this.chatRef
@@ -3012,6 +3969,9 @@ index 0000000..4db3d84
 +
 +  private releaseChat(): void {
 +    this.chatGeneration += 1
++    this.clearAttachments(true)
++    for (const url of this.imageUrls.values()) URL.revokeObjectURL(url)
++    this.imageUrls.clear()
 +    this.chatUnsubscribe?.()
 +    this.chatSessionUnsubscribe?.()
 +    this.chatUnsubscribe = undefined
@@ -3621,7 +4581,7 @@ index 0000000..4db3d84
 +    archive: '归档', archived: '已归档', pinned: '置顶', copyPath: '复制路径', copied: '已复制。',
 +    searchModels: '搜索模型', providerFailures: '部分提供方读取失败', noMatch: '没有匹配结果。', retry: '重试',
 +    close: '关闭', closeLabel: '关闭轻量界面', openLite: '轻量界面', backToChat: '返回对话',
-+    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
++    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', attachUnavailable: '附件传输服务不可用。', attachFailed: '附件上传失败。', attachUploading: '附件仍在上传，请稍候。', attachAdd: '添加附件', attachRemove: '移除附件', download: '下载', downloadStarted: '开始下载远端文件…', downloadDone: '文件已保存到本机。', downloadFailed: '下载失败。', downloadUnavailable: '该文件地址无法下载。', imageUnavailable: '图片读取失败。', imageLoading: '图片加载中…', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
 +    chatSendFailed: '发送失败。', chatStopped: '已请求停止本轮。', chatStopFailed: '停止失败。', chatHistoryFailed: '加载更早历史失败。',
 +    chatPlaceholder: '输入消息，Enter 发送，Shift+Enter 换行…', chatSend: '发送', chatStop: '停止', chatBack: '返回会话列表',
 +    chatOlder: '加载更早的消息', chatReasoning: '思考过程', chatThinking: '正在思考…', chatPending: '发送中',
@@ -3668,7 +4628,7 @@ index 0000000..4db3d84
 +  archive: 'Archive', archived: 'Archived', pinned: 'Pinned', copyPath: 'Copy path', copied: 'Copied.',
 +  searchModels: 'Search models', providerFailures: 'Some providers failed', noMatch: 'No matches.', retry: 'Retry',
 +  close: 'Close', closeLabel: 'Close Remote Lite', openLite: 'Lite UI', backToChat: 'Back to conversation',
-+  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
++  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', attachUnavailable: 'Attachment transfer is unavailable.', attachFailed: 'Attachment upload failed.', attachUploading: 'Attachments are still uploading.', attachAdd: 'Add attachment', attachRemove: 'Remove attachment', download: 'Download', downloadStarted: 'Downloading the remote file…', downloadDone: 'File saved locally.', downloadFailed: 'Download failed.', downloadUnavailable: 'This file address cannot be downloaded.', imageUnavailable: 'Could not read the image.', imageLoading: 'Loading image…', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
 +  chatSendFailed: 'Could not send.', chatStopped: 'Stop requested.', chatStopFailed: 'Could not stop.', chatHistoryFailed: 'Could not load older history.',
 +  chatPlaceholder: 'Send a message. Enter sends, Shift+Enter adds a line…', chatSend: 'Send', chatStop: 'Stop', chatBack: 'Back to sessions',
 +  chatOlder: 'Load older messages', chatReasoning: 'Reasoning', chatThinking: 'Thinking…', chatPending: 'Sending',
@@ -3731,6 +4691,60 @@ index 0000000..4db3d84
 +
 +function remoteValue(value: unknown): unknown {
 +  return isRecord(value) && value.ok === true ? value.value : value
++}
++
++
++function textValue(value: unknown): string {
++  return typeof value === 'string' ? value : ''
++}
++
++function extensionOf(mediaType: string): string {
++  switch (mediaType.toLowerCase().split(';')[0]?.trim()) {
++    case 'image/png': return 'png'
++    case 'image/jpeg': case 'image/jpg': return 'jpg'
++    case 'image/gif': return 'gif'
++    case 'image/webp': return 'webp'
++    case 'image/svg+xml': return 'svg'
++    default: return 'bin'
++  }
++}
++
++function imageUrlKey(hostKey: string, sessionId: string, path: string): string {
++  return `${hostKey}\u0000${sessionId}\u0000${path}`
++}
++
++/**
++ * Resolve a Markdown/attachment image to a Session-relative or absolute path.
++ * Full HTTP/data/blob URLs are left to the browser; custom DSH addresses name
++ * their own Session.
++ */
++function imagePathOf(src: string, sessionId: string): { sessionId: string; path: string } | undefined {
++  if (src === '') return undefined
++  if (src.startsWith('dsh-resource://file/session/')) {
++    const rest = src.slice('dsh-resource://file/session/'.length)
++    const slash = rest.indexOf('/')
++    if (slash <= 0) return undefined
++    try {
++      return {
++        sessionId: decodeURIComponent(rest.slice(0, slash)),
++        path: rest.slice(slash + 1).split('/').map(segment => decodeURIComponent(segment)).join('/'),
++      }
++    } catch {
++      return undefined
++    }
++  }
++  let path = src
++  try { path = decodeURIComponent(path) } catch { /* keep the literal source */ }
++  if (path.startsWith('file://')) path = path.slice('file://'.length)
++  if (/^[a-z][a-z0-9+.-]*:/i.test(path)) return undefined
++  return { sessionId, path }
++}
++
++function localPathOf(src: string): string | undefined {
++  const parsed = imagePathOf(src, '')
++  if (parsed !== undefined) return parsed.path
++  if (/^[a-z][a-z0-9+.-]*:/i.test(src)) return undefined
++  return src
 +}
 +
 +function isOnlineStatus(status: RemoteStatusLike | undefined): boolean {

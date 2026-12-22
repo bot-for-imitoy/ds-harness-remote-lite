@@ -156,6 +156,41 @@ export class LiteFileCache {
     return promise
   }
 
+  /**
+   * Cache bytes that do not come from `workspaceFiles` (for example a Session
+   * image attachment read through `session.readAttachment`). The loader is
+   * shared with an in-flight request; the bytes still go through the same
+   * IndexedDB store, size cap and LRU eviction as workspace files.
+   */
+  async ensureBytes(
+    hostKey: string,
+    sessionId: string,
+    path: string,
+    loader: (signal: AbortSignal) => Promise<{ data: unknown; contentType?: string; version?: number }>,
+    signal?: AbortSignal,
+  ): Promise<CachedFile> {
+    const key = fileKey(hostKey, sessionId, path)
+    const memory = this.memory.get(key)
+    if (memory !== undefined) return memory
+    const stored = await this.load(hostKey, sessionId, path)
+    if (stored !== undefined) return stored
+    const existing = this.inflight.get(key)
+    if (existing !== undefined) return existing
+    const controller = new AbortController()
+    const abort = (): void => controller.abort(signal?.reason)
+    if (signal?.aborted === true) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
+    const promise = this.fetchBytes(hostKey, sessionId, path, loader, controller.signal)
+      .finally(() => {
+        signal?.removeEventListener('abort', abort)
+        this.inflight.delete(key)
+        this.revision.emit()
+      })
+    this.inflight.set(key, promise)
+    this.revision.emit()
+    return promise
+  }
+
   /** Remove a cached copy (the UI does not expose this yet, tests use it). */
   async forget(hostKey: string, sessionId: string, path: string): Promise<void> {
     const key = fileKey(hostKey, sessionId, path)
@@ -225,6 +260,35 @@ export class LiteFileCache {
       version: typeof value.version === 'number' ? value.version : 0,
       bytes: buffer.byteLength,
       contentType: contentTypeOf(path),
+      data: buffer,
+      fetchedAt: Date.now(),
+    }
+    this.memory.set(fileKey(hostKey, sessionId, path), file)
+    this.revision.emit()
+    await this.evict()
+    const db = await this.database()
+    await liteIdbPut(db, STORE, fileKey(hostKey, sessionId, path), file)
+    return file
+  }
+
+  private async fetchBytes(
+    hostKey: string,
+    sessionId: string,
+    path: string,
+    loader: (signal: AbortSignal) => Promise<{ data: unknown; contentType?: string; version?: number }>,
+    signal: AbortSignal,
+  ): Promise<CachedFile> {
+    const value = await loader(signal)
+    if (signal.aborted) throw new DOMException('The image read was cancelled.', 'AbortError')
+    const buffer = toArrayBuffer(value.data)
+    if (buffer === undefined) throw new Error('The Host returned no bytes.')
+    if (buffer.byteLength > MAX_FILE_BYTES) throw new Error('The file exceeds the 32 MiB local cache limit.')
+    const file: CachedFile = {
+      sessionId,
+      path,
+      version: typeof value.version === 'number' ? value.version : 0,
+      bytes: buffer.byteLength,
+      contentType: value.contentType ?? contentTypeOf(path),
       data: buffer,
       fetchedAt: Date.now(),
     }

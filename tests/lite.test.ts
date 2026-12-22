@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { CacheScheduler } from '../source/packages/plugin/src/client/lite/scheduler.ts'
 import { LiteCache, hostKeyOf } from '../source/packages/plugin/src/client/lite/cache.ts'
 import { extractChatMessages } from '../source/packages/plugin/src/client/lite/chat.ts'
+import { parseInline, parseMarkdown } from '../source/packages/plugin/src/client/lite/markdown.ts'
 
 const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -88,11 +89,26 @@ async function cacheMirrorsAndRestores(): Promise<void> {
   assert.equal(restored.stats(hostKey).details, 1)
 }
 
+function markdownParsesLocalBlocks(): void {
+  const blocks = parseMarkdown('# Title\n\n**bold** and `code` ![alt](img.png)\n\n```js\nconsole.log(1)\n```\n\n- one\n- two')
+  assert.deepEqual(blocks.map(block => block.kind), ['heading', 'paragraph', 'code', 'list'])
+  const paragraph = blocks[1]
+  assert.equal(paragraph.kind, 'paragraph')
+  const inline = parseInline(paragraph.kind === 'paragraph' ? paragraph.text : '')
+  assert.equal(inline.some(token => token.kind === 'strong'), true)
+  assert.equal(inline.some(token => token.kind === 'code'), true)
+  assert.equal(inline.some(token => token.kind === 'image'), true)
+}
+
 function chatProjectionDropsHiddenAndRichRows(): void {
   const nodes = new Map<string, unknown>([
     ['u1', {
       key: 'u1', kind: 'user', visibility: 'visible',
-      data: { time: 10, content: [{ type: 'text', text: 'hello' }, { type: 'file', attachment: { name: 'a.txt' } }] },
+      data: { time: 10, content: [
+        { type: 'text', text: 'hello' },
+        { type: 'file', attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, name: 'a.txt' } },
+        { type: 'image', attachment: { attachmentId: `sha256:${'b'.repeat(64)}`, mediaType: 'image/png' } },
+      ] },
     }],
     ['a1', {
       key: 'a1', kind: 'assistant-step', visibility: 'visible',
@@ -104,7 +120,7 @@ function chatProjectionDropsHiddenAndRichRows(): void {
     }],
     ['t1', {
       key: 't1', kind: 'tool-call', visibility: 'visible',
-      data: { root: { kind: 'tool-result', name: 'bash', content: [{ type: 'text', text: 'ok' }] } },
+      data: { root: { kind: 'tool-result', name: 'write', content: [{ type: 'text', text: 'ok' }], call: { name: 'write', argsRaw: JSON.stringify({ file_path: '/tmp/out.txt' }) } } },
     }],
     ['e1', {
       key: 'e1', kind: 'turn-error', visibility: 'visible',
@@ -116,10 +132,13 @@ function chatProjectionDropsHiddenAndRichRows(): void {
     nodes: { get: (key: string) => nodes.get(key) },
   })
   assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool', 'error'])
-  assert.equal(messages[0]?.text, 'hello\n[文件: a.txt]')
+  assert.match(messages[0]?.text ?? '', /hello/)
+  assert.equal(messages[0]?.files?.[0]?.name, 'a.txt')
+  assert.equal(messages[0]?.images?.length, 1)
   assert.equal(messages[1]?.text, 'answer')
   assert.equal(messages[1]?.reasoning, 'think')
-  assert.match(messages[2]?.text ?? '', /bash/)
+  assert.match(messages[2]?.text ?? '', /write/)
+  assert.deepEqual(messages[2]?.files?.map(file => file.path), ['/tmp/out.txt'])
   assert.equal(messages[3]?.text, 'failed')
 }
 
@@ -132,6 +151,7 @@ async function hostKeySeparatesHosts(): Promise<void> {
 await schedulerOrdersHighPriorityFirst()
 await schedulerPreemptsAndRequeues()
 await cacheMirrorsAndRestores()
+markdownParsesLocalBlocks()
 chatProjectionDropsHiddenAndRichRows()
 await hostKeySeparatesHosts()
 console.log('lite tests passed')

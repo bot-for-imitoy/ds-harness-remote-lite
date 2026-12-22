@@ -21,8 +21,8 @@ import {
   type RemoteStatusLike,
 } from './cache.js'
 import { CacheScheduler } from './scheduler.js'
-import { fileNameOf, LiteFileCache } from './file-cache.js'
-import { extractChatMessages, resultErrorMessage, type LiteChatMessage } from './chat.js'
+import { fileNameOf, LiteFileCache, type CachedFile } from './file-cache.js'
+import { extractChatMessages, resultErrorMessage, type LiteChatFile, type LiteChatImage, type LiteChatMessage } from './chat.js'
 import { messageFileAttachment, messageFilePath } from '../../message-file-attachment.js'
 import { openListedSession } from '../task-notifications.js'
 
@@ -72,12 +72,23 @@ export interface LitePendingUser {
   readonly time: number
 }
 
+export interface LiteAttachmentView {
+  readonly id: string
+  readonly name: string
+  readonly kind: 'file' | 'image'
+  readonly status: 'uploading' | 'ready' | 'error'
+  readonly loaded?: number
+  readonly total?: number
+  readonly error?: string
+}
+
 export interface LiteChatState {
   readonly sessionId: string
   readonly loading: boolean
   readonly error?: string
   readonly messages: readonly LiteChatMessage[]
   readonly pending: readonly LitePendingUser[]
+  readonly attachments: readonly LiteAttachmentView[]
   readonly running: boolean
   readonly blank: boolean
   readonly hasMore: boolean
@@ -126,6 +137,8 @@ export interface LiteDeps {
   /** Opens the original Remote popup for login, pairing and authorization. */
   readonly openRemote?: () => void
   readonly isHostcTunnel?: boolean
+  /** Official Conversation draft/upload facade, used for client attachments. */
+  readonly getConversation?: () => ConversationLike | undefined
   readonly portal?: unknown
 }
 
@@ -137,6 +150,34 @@ export interface RemoteNamespaceLike {
   readonly workspaceFiles?: {
     readBytes(sessionId: string, path: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
   }
+}
+
+export interface ConversationDraftLike {
+  readonly id: string
+  readonly kind: 'file' | 'image'
+  readonly name?: string
+  readonly file?: File
+}
+
+interface UploadStateLike {
+  readonly status?: unknown
+  readonly loaded?: unknown
+  readonly total?: unknown
+  readonly message?: unknown
+}
+
+export interface ConversationLike {
+  createDrafts?(sessionId: string, files: readonly File[], uploadImages: boolean): readonly ConversationDraftLike[]
+  sendSession?(
+    session: unknown,
+    text: string,
+    attachmentIds: readonly string[],
+    mode: 'queue' | 'steer',
+    signal?: AbortSignal,
+  ): Promise<{ readonly kind?: unknown; readonly text?: unknown }>
+  releaseDraftAttachment?(id: string): void
+  releaseDraftAttachments?(drafts: readonly unknown[]): void
+  readonly fileUploads?: SnapshotSource<Record<string, UploadStateLike>>
 }
 
 export interface UiWorkspaceLike {
@@ -208,6 +249,9 @@ export class RemoteLiteRuntime {
   private chatUnsubscribe: (() => void) | undefined
   private chatSessionUnsubscribe: (() => void) | undefined
   private chatPendingSequence = 0
+  private readonly chatDrafts = new Map<string, ConversationDraftLike>()
+  private uploadTimer: ReturnType<typeof setInterval> | undefined
+  private readonly imageUrls = new Map<string, string>()
   private state: LiteUiState
   private readonly sessionsByHost = new Map<string, LiteSession[]>()
   private readonly workspacesByHost = new Map<string, LiteWorkspace[]>()
@@ -520,6 +564,7 @@ export class RemoteLiteRuntime {
       loading: true,
       messages: [],
       pending: [],
+      attachments: [],
       running: false,
       blank: false,
       hasMore: false,
@@ -597,7 +642,7 @@ export class RemoteLiteRuntime {
     const messages = extractChatMessages(snapshot)
     const pending = current.pending.filter(item => !messages.some(message =>
       message.role === 'user'
-      && message.text.trim() === item.text.trim()
+      && (message.text.trim() === item.text.trim() || message.text.includes(item.text))
       && (message.time === undefined || message.time >= item.time - 5_000)))
     const openError = session.openError?.message
     this.patch({
@@ -615,32 +660,180 @@ export class RemoteLiteRuntime {
     })
   }
 
-  /** Send plain text to the open Session. The bubble paints before the Host answers. */
+  /** A visible image asks for its bytes at the head of the idle queue. */
+  prioritizeImage(sessionId: string, image: LiteChatImage): void {
+    const hostKey = this.state.hostKey
+    if (image.src !== undefined && /^(?:https?:|data:|blob:)/i.test(image.src)) return
+    if (image.src !== undefined) {
+      const parsed = imagePathOf(image.src, sessionId)
+      if (parsed === undefined) return
+      if (this.files.peek(hostKey, parsed.sessionId, parsed.path) !== undefined) return
+      this.enqueueFile(hostKey, parsed.sessionId, parsed.path, 0)
+      return
+    }
+    const attachment = isRecord(image.attachment) ? image.attachment : undefined
+    const attachmentId = textValue(attachment?.attachmentId)
+    if (attachmentId === '') return
+    const path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`
+    if (this.files.peek(hostKey, sessionId, path) !== undefined) return
+    const id = `image-attachment:${hostKey}:${sessionId}:${attachmentId}`
+    if (this.scheduler.has(id)) return
+    this.scheduler.enqueue({
+      id,
+      priority: 0,
+      label: `image ${attachmentId.slice(0, 12)}`,
+      run: signal => this.files.ensureBytes(
+        hostKey,
+        sessionId,
+        path,
+        async () => this.readAttachmentBytes(sessionId, image.attachment),
+        signal,
+      ),
+    })
+  }
+
+  /** Add browser files to the open Session through the official upload facade. */
+  attachFiles(files: readonly File[]): void {
+    const current = this.state.chat
+    const reference = this.chatRef
+    const conversation = this.deps.getConversation?.()
+    if (current === undefined || reference === undefined || files.length === 0) return
+    if (conversation?.createDrafts === undefined) {
+      this.toast(this.text('attachUnavailable'), 'error')
+      return
+    }
+    try {
+      const drafts = conversation.createDrafts(current.sessionId, files, true)
+      for (const draft of drafts) this.chatDrafts.set(draft.id, draft)
+      this.refreshAttachmentViews()
+      this.watchUploads()
+    } catch (error) {
+      this.toast(`${this.text('attachFailed')} ${errorMessage(error)}`.trim(), 'error')
+    }
+  }
+
+  removeAttachment(id: string): void {
+    this.deps.getConversation?.()?.releaseDraftAttachment?.(id)
+    this.chatDrafts.delete(id)
+    this.refreshAttachmentViews()
+  }
+
+  private watchUploads(): void {
+    if (this.uploadTimer !== undefined) return
+    this.uploadTimer = setInterval(() => {
+      this.refreshAttachmentViews()
+      if (this.chatDrafts.size === 0 || this.attachmentsSettled()) this.stopUploadWatch()
+    }, 250)
+  }
+
+  private stopUploadWatch(): void {
+    if (this.uploadTimer === undefined) return
+    clearInterval(this.uploadTimer)
+    this.uploadTimer = undefined
+  }
+
+  private attachmentsSettled(): boolean {
+    const current = this.state.chat
+    return current === undefined || current.attachments.every(view => view.status !== 'uploading')
+  }
+
+  private refreshAttachmentViews(): void {
+    const current = this.state.chat
+    const conversation = this.deps.getConversation?.()
+    if (current === undefined) return
+    const uploads = conversation?.fileUploads?.getSnapshot() ?? {}
+    const views: LiteAttachmentView[] = []
+    for (const draft of this.chatDrafts.values()) {
+      const upload = uploads[draft.id]
+      const status = textValue(upload?.status)
+      const name = draft.name ?? draft.file?.name ?? (draft.kind === 'image' ? 'image' : 'file')
+      if (status === 'ready') {
+        views.push({ id: draft.id, name, kind: draft.kind, status: 'ready' })
+      } else if (status === 'error') {
+        views.push({
+          id: draft.id,
+          name,
+          kind: draft.kind,
+          status: 'error',
+          error: textValue(upload?.message) || this.text('attachFailed'),
+        })
+      } else {
+        views.push({
+          id: draft.id,
+          name,
+          kind: draft.kind,
+          status: 'uploading',
+          ...(typeof upload?.loaded === 'number' ? { loaded: upload.loaded } : {}),
+          ...(typeof upload?.total === 'number' ? { total: upload.total } : {}),
+        })
+      }
+    }
+    this.patch({ chat: { ...current, attachments: views } })
+  }
+
+  private clearAttachments(release: boolean): void {
+    const conversation = this.deps.getConversation?.()
+    for (const draft of this.chatDrafts.values()) {
+      if (!release) continue
+      try { conversation?.releaseDraftAttachment?.(draft.id) } catch { /* already settled */ }
+    }
+    this.chatDrafts.clear()
+    this.stopUploadWatch()
+    const current = this.state.chat
+    if (current !== undefined) this.patch({ chat: { ...current, attachments: [] } })
+  }
+
+  /** Send text and pending attachments to the open Session. */
   async sendChat(text: string): Promise<void> {
     const value = text.trim()
     const reference = this.chatRef
     const current = this.state.chat
-    if (value === '' || reference === undefined || current === undefined) return
-    if (this.deps.isHostcTunnel === true) {
-      // A hostc page is the Host's own Web UI; the original Remote channel is not
-      // the carrier there, but the local Session prompt still goes through the
-      // official gateway. Keep it enabled unless the binding is absent.
+    if ((value === '' && (current?.attachments.length ?? 0) === 0) || reference === undefined || current === undefined) return
+    if (current.attachments.some(view => view.status === 'uploading')) {
+      this.toast(this.text('attachUploading'), 'info')
+      return
     }
+    if (current.attachments.some(view => view.status === 'error')) {
+      this.toast(this.text('attachFailed'), 'error')
+      return
+    }
+    const attachmentNames = current.attachments.map(view => view.name).join(', ')
     const pending: LitePendingUser = {
       id: ++this.chatPendingSequence,
-      text: value,
+      text: value || `[${attachmentNames}]`,
       time: Date.now(),
     }
     this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: true } })
     try {
-      const prompt = reference.binding.session.prompt
-      if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
-      const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
-      const failure = resultErrorMessage(result)
-      if (failure !== undefined) throw new Error(failure)
+      if (current.attachments.length > 0) {
+        const conversation = this.deps.getConversation?.()
+        if (conversation?.sendSession === undefined) throw new Error(this.text('attachUnavailable'))
+        const outcome = await conversation.sendSession(
+          reference.binding.session,
+          value,
+          current.attachments.map(view => view.id),
+          'queue',
+        )
+        if (outcome?.kind === 'error') throw new Error(textValue(outcome.text) || this.text('chatSendFailed'))
+        this.chatDrafts.clear()
+        this.stopUploadWatch()
+        const latest = this.state.chat
+        if (latest !== undefined) this.patch({ chat: { ...latest, attachments: [] } })
+      } else {
+        const prompt = reference.binding.session.prompt
+        if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
+        const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
+        const failure = resultErrorMessage(result)
+        if (failure !== undefined) throw new Error(failure)
+      }
       const latest = this.state.chat
       if (latest !== undefined) this.patch({ chat: { ...latest, sending: false } })
       this.syncChat()
+      setTimeout(() => {
+        const currentChat = this.state.chat
+        if (currentChat === undefined) return
+        this.patch({ chat: { ...currentChat, pending: currentChat.pending.filter(item => item.id !== pending.id) } })
+      }, 5_000)
     } catch (error) {
       const latest = this.state.chat
       if (latest !== undefined) {
@@ -656,6 +849,101 @@ export class RemoteLiteRuntime {
       throw error
     }
   }
+
+  /** Download one remote artifact into the browser's local file cache. */
+  async downloadFile(sessionId: string, file: LiteChatFile): Promise<void> {
+    const path = localPathOf(file.path)
+    if (path === undefined) {
+      this.toast(this.text('downloadUnavailable'), 'error')
+      return
+    }
+    try {
+      this.toast(this.text('downloadStarted'), 'info')
+      const cached = await this.files.ensure(this.state.hostKey, sessionId, path, () => this.deps.remote()?.workspaceFiles)
+      this.files.download(cached)
+      this.toast(this.text('downloadDone'), 'success')
+    } catch (error) {
+      this.toast(`${this.text('downloadFailed')} ${errorMessage(error)}`.trim(), 'error')
+    }
+  }
+
+  /** Resolve a chat image to a blob URL backed by the local byte cache. */
+  async resolveImage(sessionId: string, image: LiteChatImage, signal?: AbortSignal): Promise<string | undefined> {
+    if (image.src !== undefined) {
+      const src = image.src
+      if (/^(?:https?:|data:|blob:)/i.test(src)) return src
+      const parsed = imagePathOf(src, sessionId)
+      if (parsed === undefined) return undefined
+      const key = imageUrlKey(this.state.hostKey, parsed.sessionId, parsed.path)
+      const existing = this.imageUrls.get(key)
+      if (existing !== undefined) return existing
+      const file = await this.files.ensure(
+        this.state.hostKey,
+        parsed.sessionId,
+        parsed.path,
+        () => this.deps.remote()?.workspaceFiles,
+        signal,
+      )
+      return this.imageUrlFor(key, file)
+    }
+    if (image.attachment !== undefined) {
+      const attachment = isRecord(image.attachment) ? image.attachment : undefined
+      const attachmentId = textValue(attachment?.attachmentId)
+      if (attachmentId === '') return undefined
+      const key = imageUrlKey(this.state.hostKey, sessionId, `attachment:${attachmentId}`)
+      const existing = this.imageUrls.get(key)
+      if (existing !== undefined) return existing
+      const path = `.dsh-remote-image/${attachmentId}.${extensionOf(textValue(attachment?.mediaType))}`
+      const file = await this.files.ensureBytes(
+        this.state.hostKey,
+        sessionId,
+        path,
+        async () => this.readAttachmentBytes(sessionId, image.attachment),
+        signal,
+      )
+      return this.imageUrlFor(key, file)
+    }
+    return undefined
+  }
+
+  private imageUrlFor(key: string, file: CachedFile): string {
+    const existing = this.imageUrls.get(key)
+    if (existing !== undefined) return existing
+    const url = URL.createObjectURL(this.files.blob(file))
+    this.imageUrls.set(key, url)
+    return url
+  }
+
+  private async readAttachmentBytes(
+    sessionId: string,
+    attachment: unknown,
+  ): Promise<{ data: unknown; contentType?: string; version?: number }> {
+    const reference = this.chatRef
+    const read = reference?.binding.session.readAttachment
+    if (reference === undefined || reference.binding.session === undefined || read === undefined
+      || reference.binding.session.sessionId !== sessionId) {
+      throw new Error(this.text('imageUnavailable'))
+    }
+    const result = await read.call(reference.binding.session, attachment)
+    if (result === undefined || result === null) throw new Error(this.text('imageUnavailable'))
+    if (typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
+      const failure = resultErrorMessage(result)
+      throw new Error(failure ?? this.text('imageUnavailable'))
+    }
+    const value = (typeof result === 'object' && (result as { ok?: unknown }).ok === true
+      ? (result as { value?: unknown }).value
+      : result) as { data?: unknown; attachment?: Record<string, unknown> }
+    const valueRecord = isRecord(value) ? value : undefined
+    const attachmentRecord = isRecord(attachment) ? attachment : undefined
+    const mediaType = textValue(valueRecord?.attachment && isRecord(valueRecord.attachment)
+      ? valueRecord.attachment.mediaType
+      : undefined) || textValue(attachmentRecord?.mediaType)
+    return {
+      data: valueRecord?.data ?? value,
+      ...(mediaType === '' ? {} : { contentType: mediaType }),
+    }
+  }
+
 
   async stopChat(): Promise<void> {
     const reference = this.chatRef
@@ -696,6 +984,9 @@ export class RemoteLiteRuntime {
 
   private releaseChat(): void {
     this.chatGeneration += 1
+    this.clearAttachments(true)
+    for (const url of this.imageUrls.values()) URL.revokeObjectURL(url)
+    this.imageUrls.clear()
     this.chatUnsubscribe?.()
     this.chatSessionUnsubscribe?.()
     this.chatUnsubscribe = undefined
@@ -1305,7 +1596,7 @@ const ZH: Record<LiteTextKey, string> = {
     archive: '归档', archived: '已归档', pinned: '置顶', copyPath: '复制路径', copied: '已复制。',
     searchModels: '搜索模型', providerFailures: '部分提供方读取失败', noMatch: '没有匹配结果。', retry: '重试',
     close: '关闭', closeLabel: '关闭轻量界面', openLite: '轻量界面', backToChat: '返回对话',
-    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
+    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', attachUnavailable: '附件传输服务不可用。', attachFailed: '附件上传失败。', attachUploading: '附件仍在上传，请稍候。', attachAdd: '添加附件', attachRemove: '移除附件', download: '下载', downloadStarted: '开始下载远端文件…', downloadDone: '文件已保存到本机。', downloadFailed: '下载失败。', downloadUnavailable: '该文件地址无法下载。', imageUnavailable: '图片读取失败。', imageLoading: '图片加载中…', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
     chatSendFailed: '发送失败。', chatStopped: '已请求停止本轮。', chatStopFailed: '停止失败。', chatHistoryFailed: '加载更早历史失败。',
     chatPlaceholder: '输入消息，Enter 发送，Shift+Enter 换行…', chatSend: '发送', chatStop: '停止', chatBack: '返回会话列表',
     chatOlder: '加载更早的消息', chatReasoning: '思考过程', chatThinking: '正在思考…', chatPending: '发送中',
@@ -1352,7 +1643,7 @@ const EN: Record<string, string> = {
   archive: 'Archive', archived: 'Archived', pinned: 'Pinned', copyPath: 'Copy path', copied: 'Copied.',
   searchModels: 'Search models', providerFailures: 'Some providers failed', noMatch: 'No matches.', retry: 'Retry',
   close: 'Close', closeLabel: 'Close Remote Lite', openLite: 'Lite UI', backToChat: 'Back to conversation',
-  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
+  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', attachUnavailable: 'Attachment transfer is unavailable.', attachFailed: 'Attachment upload failed.', attachUploading: 'Attachments are still uploading.', attachAdd: 'Add attachment', attachRemove: 'Remove attachment', download: 'Download', downloadStarted: 'Downloading the remote file…', downloadDone: 'File saved locally.', downloadFailed: 'Download failed.', downloadUnavailable: 'This file address cannot be downloaded.', imageUnavailable: 'Could not read the image.', imageLoading: 'Loading image…', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
   chatSendFailed: 'Could not send.', chatStopped: 'Stop requested.', chatStopFailed: 'Could not stop.', chatHistoryFailed: 'Could not load older history.',
   chatPlaceholder: 'Send a message. Enter sends, Shift+Enter adds a line…', chatSend: 'Send', chatStop: 'Stop', chatBack: 'Back to sessions',
   chatOlder: 'Load older messages', chatReasoning: 'Reasoning', chatThinking: 'Thinking…', chatPending: 'Sending',
@@ -1415,6 +1706,60 @@ function isRemoteFailure(value: unknown): boolean {
 
 function remoteValue(value: unknown): unknown {
   return isRecord(value) && value.ok === true ? value.value : value
+}
+
+
+function textValue(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function extensionOf(mediaType: string): string {
+  switch (mediaType.toLowerCase().split(';')[0]?.trim()) {
+    case 'image/png': return 'png'
+    case 'image/jpeg': case 'image/jpg': return 'jpg'
+    case 'image/gif': return 'gif'
+    case 'image/webp': return 'webp'
+    case 'image/svg+xml': return 'svg'
+    default: return 'bin'
+  }
+}
+
+function imageUrlKey(hostKey: string, sessionId: string, path: string): string {
+  return `${hostKey}\u0000${sessionId}\u0000${path}`
+}
+
+/**
+ * Resolve a Markdown/attachment image to a Session-relative or absolute path.
+ * Full HTTP/data/blob URLs are left to the browser; custom DSH addresses name
+ * their own Session.
+ */
+function imagePathOf(src: string, sessionId: string): { sessionId: string; path: string } | undefined {
+  if (src === '') return undefined
+  if (src.startsWith('dsh-resource://file/session/')) {
+    const rest = src.slice('dsh-resource://file/session/'.length)
+    const slash = rest.indexOf('/')
+    if (slash <= 0) return undefined
+    try {
+      return {
+        sessionId: decodeURIComponent(rest.slice(0, slash)),
+        path: rest.slice(slash + 1).split('/').map(segment => decodeURIComponent(segment)).join('/'),
+      }
+    } catch {
+      return undefined
+    }
+  }
+  let path = src
+  try { path = decodeURIComponent(path) } catch { /* keep the literal source */ }
+  if (path.startsWith('file://')) path = path.slice('file://'.length)
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path)) return undefined
+  return { sessionId, path }
+}
+
+function localPathOf(src: string): string | undefined {
+  const parsed = imagePathOf(src, '')
+  if (parsed !== undefined) return parsed.path
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src)) return undefined
+  return src
 }
 
 function isOnlineStatus(status: RemoteStatusLike | undefined): boolean {
