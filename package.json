@@ -1,6 +1,6 @@
 {
   "name": "ds-harness-remote-lite",
-  "version": "0.6.12-lite.1",
+  "version": "0.6.12-lite.2",
   "private": true,
   "type": "module",
   "description": "Local-first Remote Lite Web UI and cache patch for the ds-harness-remote DSH plugin",

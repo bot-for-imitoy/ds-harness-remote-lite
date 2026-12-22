@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import { CacheScheduler } from '../source/packages/plugin/src/client/lite/scheduler.ts'
 import { LiteCache, hostKeyOf } from '../source/packages/plugin/src/client/lite/cache.ts'
+import { extractChatMessages } from '../source/packages/plugin/src/client/lite/chat.ts'
 
 const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -87,6 +88,41 @@ async function cacheMirrorsAndRestores(): Promise<void> {
   assert.equal(restored.stats(hostKey).details, 1)
 }
 
+function chatProjectionDropsHiddenAndRichRows(): void {
+  const nodes = new Map<string, unknown>([
+    ['u1', {
+      key: 'u1', kind: 'user', visibility: 'visible',
+      data: { time: 10, content: [{ type: 'text', text: 'hello' }, { type: 'file', attachment: { name: 'a.txt' } }] },
+    }],
+    ['a1', {
+      key: 'a1', kind: 'assistant-step', visibility: 'visible',
+      data: { time: 11, status: 'settled', blocks: [{ kind: 'reasoning', text: 'think' }, { kind: 'text', text: 'answer' }] },
+    }],
+    ['a2', {
+      key: 'a2', kind: 'assistant-step', visibility: 'hidden',
+      data: { time: 12, status: 'settled', blocks: [{ kind: 'text', text: 'hidden' }] },
+    }],
+    ['t1', {
+      key: 't1', kind: 'tool-call', visibility: 'visible',
+      data: { root: { kind: 'tool-result', name: 'bash', content: [{ type: 'text', text: 'ok' }] } },
+    }],
+    ['e1', {
+      key: 'e1', kind: 'turn-error', visibility: 'visible',
+      data: { time: 13, message: 'failed' },
+    }],
+  ])
+  const messages = extractChatMessages({
+    order: ['u1', 'a1', 'a2', 't1', 'e1'],
+    nodes: { get: (key: string) => nodes.get(key) },
+  })
+  assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool', 'error'])
+  assert.equal(messages[0]?.text, 'hello\n[文件: a.txt]')
+  assert.equal(messages[1]?.text, 'answer')
+  assert.equal(messages[1]?.reasoning, 'think')
+  assert.match(messages[2]?.text ?? '', /bash/)
+  assert.equal(messages[3]?.text, 'failed')
+}
+
 async function hostKeySeparatesHosts(): Promise<void> {
   assert.equal(hostKeyOf(undefined, 'http://local'), 'local:http://local')
   assert.equal(hostKeyOf({ mode: 'local' }, 'http://local'), 'local:http://local')
@@ -96,5 +132,6 @@ async function hostKeySeparatesHosts(): Promise<void> {
 await schedulerOrdersHighPriorityFirst()
 await schedulerPreemptsAndRequeues()
 await cacheMirrorsAndRestores()
+chatProjectionDropsHiddenAndRichRows()
 await hostKeySeparatesHosts()
 console.log('lite tests passed')

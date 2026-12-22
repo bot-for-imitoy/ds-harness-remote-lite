@@ -35,7 +35,7 @@ index 0540570..9a69862 100644
    relayUploadTooLarge: 'Файл перевищує поточний ліміт завантаження ({size}). Через Relay і TURN ліміт становить 20 МіБ на файл або 100 МіБ, якщо з’єднання підтримує ліміт передплати.',
    serverSavedLive: 'Адресу сервера збережено й застосовано.',
 diff --git a/packages/plugin/src/client.ts b/packages/plugin/src/client.ts
-index fad98a3..60b5373 100644
+index fad98a3..ef9a69a 100644
 --- a/packages/plugin/src/client.ts
 +++ b/packages/plugin/src/client.ts
 @@ -28,6 +28,8 @@ import type {
@@ -56,7 +56,7 @@ index fad98a3..60b5373 100644
      ]
  
      function RemoteModeAction(props: {
-@@ -477,10 +481,59 @@ window.__ModuleLoader__.load({
+@@ -477,10 +481,62 @@ window.__ModuleLoader__.load({
        })
        ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
        ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
@@ -75,6 +75,9 @@ index fad98a3..60b5373 100644
 +        layout: () => ctx.get('layout') as never,
 +        statusFeed,
 +        locale: ctx.locale,
++        control,
++        openRemote,
++        isHostcTunnel,
 +        portal,
 +      }, clientModuleId)
 +      ctx.effect(() => () => remoteLite.dispose(), 'ds-harness-remote: lite runtime')
@@ -118,7 +121,7 @@ index fad98a3..60b5373 100644
        })
        ctx.inject(['uiConversation', 'sidebarRight'], previewContext => {
          const conversation = previewContext.get<MessageFileConversation>('uiConversation')
-@@ -678,6 +731,7 @@ window.__ModuleLoader__.load({
+@@ -678,6 +734,7 @@ window.__ModuleLoader__.load({
            preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
            sidebarEntry,
            portal,
@@ -128,10 +131,10 @@ index fad98a3..60b5373 100644
        // rc.1 Plugins-page configuration surfaces. `plugins.item` is reserved
 diff --git a/packages/plugin/src/client/lite/app.ts b/packages/plugin/src/client/lite/app.ts
 new file mode 100644
-index 0000000..10a9a8f
+index 0000000..74d301a
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/app.ts
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,1116 @@
 +/**
 + * Remote Lite page and its global toast seat.
 + *
@@ -144,9 +147,12 @@ index 0000000..10a9a8f
 +  formatBytes,
 +  formatRelative,
 +  formatTime,
++  type LiteChatMessage,
++  type LiteChatState,
 +  type LitePendingModel,
 +  type LiteUiState,
 +  type LiteToast,
++  type RemoteDeviceLike,
 +  type RemoteLiteRuntime,
 +} from './runtime.js'
 +import type { LiteDetail, LiteModelCatalog, LiteSession, LiteWorkspace } from './cache.js'
@@ -224,6 +230,256 @@ index 0000000..10a9a8f
 +      h('path', { d: 'M7 8h7M7 12h4M3 21h18M9 18v3M15 18v3' }))
 +  }
 +
++
++  function ChatView(props: {
++    session: LiteSession
++    chat: LiteChatState
++    catalog: LiteModelCatalog | undefined
++    currentModel: Selection | undefined
++    lang: 'zh' | 'en'
++    t: (key: string, vars?: Record<string, string | number>) => string
++    onBack: () => void
++    onFull: () => void
++  }): unknown {
++    const { chat, lang, t, session } = props
++    const [draft, setDraft] = React.useState('')
++    const scrollRef = React.useRef<HTMLElement | null>(null)
++    const stick = React.useRef(true)
++    const lastMessage = chat.messages[chat.messages.length - 1]
++
++    React.useEffect(() => {
++      stick.current = true
++      const element = scrollRef.current
++      if (element !== null) element.scrollTop = element.scrollHeight
++    }, [chat.sessionId])
++
++    React.useEffect(() => {
++      const element = scrollRef.current
++      if (element === null || !stick.current) return
++      const frame = requestAnimationFrame(() => { element.scrollTop = element.scrollHeight })
++      return () => cancelAnimationFrame(frame)
++    }, [chat.sessionId, chat.messages.length, chat.pending.length, lastMessage?.text, chat.running, chat.loading])
++
++    const scroll = (event: Event): void => {
++      const element = event.target as HTMLElement
++      stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48
++    }
++
++    const send = async (): Promise<void> => {
++      const text = draft.trim()
++      if (text === '' || chat.sending || chat.loading) return
++      setDraft('')
++      try {
++        await runtime.sendChat(text)
++      } catch {
++        setDraft(previous => previous === '' ? text : previous)
++      }
++    }
++
++    const modelSelect = (): unknown => {
++      const catalog = props.catalog
++      if (catalog === undefined || catalog.groups.length === 0) return null
++      const value = props.currentModel === undefined ? '' : `${props.currentModel.provider}::${props.currentModel.model}`
++      return h('select', {
++        className: 'dshRemoteLiteChatModel',
++        value,
++        title: t('selectModel'),
++        'aria-label': t('selectModel'),
++        disabled: chat.sending || chat.loading,
++        onChange: (event: Event) => {
++          const [provider, model] = (event.target as HTMLSelectElement).value.split('::')
++          const found = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
++          const effort = found?.reasoning?.defaultEffort ?? props.currentModel?.reasoningEffort
++          if (provider === undefined || model === undefined || provider === '' || model === '') return
++          void runtime.selectModel({
++            sessionId: session.id,
++            provider,
++            model,
++            ...(effort === undefined ? {} : { reasoningEffort: effort }),
++          })
++        },
++      }, ...catalog.groups.map(group => h('optgroup', { key: group.id, label: group.name },
++        ...group.models.map(model => h('option', { key: `${group.id}::${model.id}`, value: `${group.id}::${model.id}`, disabled: false }, model.name)))))
++    }
++
++    const messageView = (message: LiteChatMessage, pending = false): unknown => {
++      if (message.role === 'user') {
++        return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isUser${pending ? ' isPending' : ''}` },
++          h('div', { className: 'dshRemoteLiteChatBubble' },
++            h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
++            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
++              message.steering === true ? h('span', { className: 'dshRemoteLiteBadge' }, lang === 'zh' ? '引导' : 'Steer') : null,
++              h('span', null, pending ? t('chatPending') : message.time === undefined ? '' : formatTime(message.time, lang)))))
++      }
++      if (message.role === 'assistant') {
++        const running = message.status === 'running'
++        return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isAssistant${running ? ' isStreaming' : ''}` },
++          h('div', { className: 'dshRemoteLiteChatBubble' },
++            message.reasoning === undefined || message.reasoning === ''
++              ? null
++              : h('details', { className: 'dshRemoteLiteChatReasoning' },
++                h('summary', null, t('chatReasoning')),
++                h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.reasoning)),
++            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
++            message.interrupted === true ? h('div', { className: 'dshRemoteLiteChatBubbleMeta isError' }, lang === 'zh' ? '已停止' : 'Stopped') : null,
++            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
++              message.status === 'running' ? t('chatThinking') : message.time === undefined ? '' : formatTime(message.time, lang))))
++      }
++      if (message.role === 'tool') {
++        const [title, ...rest] = message.text.split('\n')
++        return h('details', { key: message.key, className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
++          h('summary', null, title),
++          h('pre', null, rest.join('\n')))
++      }
++      if (message.role === 'error') {
++        return h('div', { key: message.key, className: 'dshRemoteLiteChatError', role: 'alert' }, message.text)
++      }
++      return h('div', { key: message.key, className: 'dshRemoteLiteChatSystem' }, message.text)
++    }
++
++    const messages = [
++      ...chat.messages.map(message => messageView(message)),
++      ...chat.pending.map(pending => messageView({
++        key: `pending:${pending.id}`,
++        role: 'user',
++        text: pending.text,
++        time: pending.time,
++      }, true)),
++    ]
++    const lastAssistantRunning = lastMessage?.role === 'assistant' && lastMessage.status === 'running'
++
++    return h('section', { className: 'dshRemoteLiteChat' },
++      h('header', { className: 'dshRemoteLiteChatHeader' },
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteSmallButton',
++          onClick: props.onBack,
++        }, '← ', t('chatBack')),
++        h('div', { className: 'dshRemoteLiteChatTitle' },
++          h('strong', null, session.displayTitle),
++          chat.running ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('running')) : null),
++        modelSelect(),
++        chat.running
++          ? h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton isDanger',
++            disabled: chat.stopping,
++            onClick: () => { void runtime.stopChat() },
++          }, chat.stopping ? t('loading') : t('chatStop'))
++          : null,
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteSmallButton',
++          title: t('openFull'),
++          onClick: props.onFull,
++        }, t('chatFull'))),
++      h('div', { className: 'dshRemoteLiteChatScroll', ref: (element: HTMLElement | null) => { scrollRef.current = element }, onScroll: scroll },
++        chat.hasMore
++          ? h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteChatOlder',
++            onClick: () => { void runtime.loadOlderChat() },
++          }, t('chatOlder'))
++          : null,
++        chat.loading
++          ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatLoading'))
++          : messages.length === 0
++            ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatEmpty'))
++            : h('div', { className: 'dshRemoteLiteChatMessages' }, ...messages),
++        chat.error === undefined ? null : h('div', { className: 'dshRemoteLiteChatError' }, chat.error),
++        chat.running && !lastAssistantRunning
++          ? h('div', { className: 'dshRemoteLiteChatTyping' }, h('i', { 'aria-hidden': true }), t('chatThinking'))
++          : null),
++      h('div', { className: 'dshRemoteLiteChatComposer' },
++        h('textarea', {
++          rows: 2,
++          value: draft,
++          placeholder: t('chatPlaceholder'),
++          'aria-label': t('chatPlaceholder'),
++          disabled: chat.loading,
++          onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
++          onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
++          onKeyDown: (event: KeyboardEvent) => {
++            if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
++            event.preventDefault()
++            void send()
++          },
++        }),
++        h('div', { className: 'dshRemoteLiteChatComposerActions' },
++          h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteButton isPrimary',
++            disabled: draft.trim() === '' || chat.sending || chat.loading,
++            onClick: () => { void send() },
++          }, chat.sending ? t('chatPending') : t('chatSend')))))
++  }
++
++  function HostPicker(props: {
++    state: LiteUiState
++    t: (key: string, vars?: Record<string, string | number>) => string
++    onClose: () => void
++  }): unknown {
++    const { state, t } = props
++    React.useEffect(() => {
++      const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') { event.preventDefault(); props.onClose() } }
++      document.addEventListener('keydown', onKey)
++      return () => document.removeEventListener('keydown', onKey)
++    }, [props.onClose])
++    const currentLocal = state.status?.mode !== 'remote'
++    const currentRemoteId = state.status?.mode === 'remote' ? state.status.target?.deviceId : undefined
++    const hostRow = (host: RemoteDeviceLike): unknown => {
++      const current = currentRemoteId === host.deviceId
++      const connecting = state.connectingHost === host.deviceId
++      return h('div', { key: host.deviceId, className: `dshRemoteLiteHostRow${current ? ' isCurrent' : ''}` },
++        h('span', { className: `dshRemoteLiteHostPulse${host.online === true ? ' isOnline' : ''}`, 'aria-hidden': true }),
++        h('div', { className: 'dshRemoteLiteHostInfo' },
++          h('strong', null, host.name),
++          h('span', null, [host.platform, host.online === true ? t('hostOnline') : t('hostOffline')].filter(Boolean).join(' · '))),
++        current
++          ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('hostsCurrent'))
++          : h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton isPrimary',
++            disabled: state.connectingHost !== undefined,
++            onClick: () => { void runtime.connectHost(host.deviceId) },
++          }, connecting ? t('hostsConnecting') : t('hostsConnect')))
++    }
++    return h('div', { className: 'dshRemoteLiteHostBackdrop', role: 'presentation', onMouseDown: (event: MouseEvent) => {
++      if (event.target === event.currentTarget) props.onClose()
++    } },
++      h('section', { className: 'dshRemoteLiteHostPicker', role: 'dialog', 'aria-modal': true, 'aria-label': t('hostsTitle') },
++        h('header', null,
++          h('div', null,
++            h('strong', null, t('hostsTitle')),
++            h('p', null, t('hostsHint'))),
++          h('button', { type: 'button', className: 'dshRemoteLiteIconButton', 'aria-label': t('hostsClose'), onClick: props.onClose }, '×')),
++        h('div', { className: 'dshRemoteLiteHostList' },
++          h('div', { className: `dshRemoteLiteHostRow${currentLocal ? ' isCurrent' : ''}` },
++            h('span', { className: `dshRemoteLiteHostPulse${state.online ? ' isOnline' : ''}`, 'aria-hidden': true }),
++            h('div', { className: 'dshRemoteLiteHostInfo' },
++              h('strong', null, t('hostsLocal')),
++              h('span', null, state.online ? t('hostOnline') : t('hostOffline'))),
++            currentLocal
++              ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('hostsCurrent'))
++              : h('button', {
++                type: 'button',
++                className: 'dshRemoteLiteSmallButton isPrimary',
++                disabled: state.connectingHost !== undefined,
++                onClick: () => { void runtime.connectHost(undefined) },
++              }, state.connectingHost === 'local' ? t('hostsConnecting') : t('hostsConnect'))),
++          state.hostsLoading
++            ? h('p', { className: 'dshRemoteLiteMuted' }, t('loading'))
++            : state.hosts.length === 0
++              ? h('p', { className: 'dshRemoteLiteMuted' }, t('hostsEmpty'))
++              : state.hosts.map(hostRow),
++          state.hostsError === undefined ? null : h('div', { className: 'dshRemoteLiteHostError', role: 'alert' }, state.hostsError)),
++        h('footer', null,
++          h('button', { type: 'button', className: 'dshRemoteLiteButton', disabled: state.hostsLoading, onClick: () => { void runtime.loadHosts(true) } }, t('hostsRefresh')),
++          h('button', { type: 'button', className: 'dshRemoteLiteButton isPrimary', onClick: () => runtime.openRemoteLogin() }, t('hostsLogin')),
++          h('button', { type: 'button', className: 'dshRemoteLiteButton', onClick: props.onClose }, t('hostsClose')))))
++  }
++
 +  function Panel(): unknown {
 +    const state = useRuntimeState()
 +    const lang = runtime.lang
@@ -278,6 +534,8 @@ index 0000000..10a9a8f
 +      ? undefined
 +      : sessions.find(session => session.id === state.selectedSessionId)
 +        ?? index.sessions.find(session => session.id === state.selectedSessionId)
++    const chatting = state.chatOpen && selectedSession !== undefined
++    const chat = chatting && state.chat?.sessionId === selectedSession.id ? state.chat : undefined
 +    const detail = state.detail ?? (selectedSession === undefined ? undefined : runtime.peekDetail(selectedSession.id))
 +    const currentModel = selectedSession === undefined ? undefined : effectiveModel(selectedSession, state.pendingModel, detail, index.models)
 +    const catalog = index.models
@@ -530,7 +788,13 @@ index 0000000..10a9a8f
 +        },
 +          h('option', { value: '' }, t('allSessions')),
 +          ...workspaces.map(workspace => h('option', { key: workspace.workspaceId, value: workspace.workspaceId }, workspace.title || workspace.path))),
-+        h('span', { className: 'dshRemoteLiteSectionHint' }, t('sessionsHint'))),
++        h('div', { className: 'dshRemoteLiteSectionTools' },
++          h('span', { className: 'dshRemoteLiteSectionHint' }, t('sessionsHint')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton isPrimary',
++            onClick: () => { void runtime.createSession() },
++          }, '+ ', t('newSession')))) ,
 +      scopedSessions.length === 0
 +        ? h('div', { className: 'dshRemoteLiteEmpty' }, query === '' ? t('noSessions') : t('noMatch'))
 +        : h('div', { className: 'dshRemoteLiteRows' },
@@ -593,9 +857,23 @@ index 0000000..10a9a8f
 +          h('span', { className: 'dshRemoteLiteRailText' }, workspace.title || workspace.path),
 +          h('span', { className: 'dshRemoteLiteRailCount' }, String(workspace.sessionIds.length)))),
 +        filteredWorkspaces.length === 0 ? h('p', { className: 'dshRemoteLiteRailEmpty' }, query === '' ? t('noWorkspaces') : t('noMatch')) : null),
-+      h('main', { className: 'dshRemoteLiteMain' },
-+        state.tab === 'workspaces' ? workspacesSection : state.tab === 'sessions' ? sessionsSection : modelsSection),
-+      h('aside', { className: `dshRemoteLiteAside${selectedSession === undefined ? ' isIdle' : ''}` }, detailPane()))
++      h('main', { className: `dshRemoteLiteMain${chatting ? ' isChat' : ''}` },
++        chatting && selectedSession !== undefined
++          ? chat === undefined
++            ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatLoading'))
++            : h(ChatView, {
++              key: selectedSession.id,
++              session: selectedSession,
++              chat,
++              catalog,
++              currentModel,
++              lang,
++              t,
++              onBack: () => runtime.closeChat(),
++              onFull: () => { void runtime.openSession(selectedSession.id) },
++            })
++          : state.tab === 'workspaces' ? workspacesSection : state.tab === 'sessions' ? sessionsSection : modelsSection),
++      chatting ? null : h('aside', { className: `dshRemoteLiteAside${selectedSession === undefined ? ' isIdle' : ''}` }, detailPane()))
 +
 +    const footer = h('footer', { className: 'dshRemoteLiteFooter' },
 +      h('div', { className: 'dshRemoteLiteCacheStatus' },
@@ -633,17 +911,24 @@ index 0000000..10a9a8f
 +          },
 +        }, t('clearCache'))))
 +
-+    return h('div', { className: 'dshRemoteLiteRoot' },
++    return h('div', { className: `dshRemoteLiteRoot${chatting ? ' isChatting' : ''}` },
 +      h('header', { className: 'dshRemoteLiteHeader' },
 +        h('div', { className: 'dshRemoteLiteHeaderTop' },
 +          h('span', { className: 'dshRemoteLiteTitleIcon' }, h(Icon, { size: 20 })),
 +          h('div', { className: 'dshRemoteLiteTitleGroup' },
 +            h('div', { className: 'dshRemoteLiteTitleLine' },
 +              h('h1', null, t('title')),
-+              h('span', { className: `dshRemoteLiteHostChip${remote ? ' isRemote' : ''}${online ? ' isOnline' : ''}` },
++              h('button', {
++                type: 'button',
++                className: `dshRemoteLiteHostChip${remote ? ' isRemote' : ''}${online ? ' isOnline' : ''}`,
++                title: t('switchHost'),
++                'aria-label': `${t('switchHost')}: ${remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost')}`,
++                onClick: () => runtime.openHostPicker(),
++              },
 +                h('i', { 'aria-hidden': true }),
 +                remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'),
-+                h('span', { className: 'dshRemoteLiteHostState' }, online ? t('online') : t('offline')))),
++                h('span', { className: 'dshRemoteLiteHostState' }, online ? t('online') : t('offline')),
++                h('span', { className: 'dshRemoteLiteHostChevron', 'aria-hidden': true }, '⌄'))),
 +            h('p', null, t('subtitle'))),
 +          h('label', { className: 'dshRemoteLiteSearch' },
 +            h('svg', { viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
@@ -675,7 +960,10 @@ index 0000000..10a9a8f
 +          tabButton('sessions', t('tabsSessions'), sessions.length),
 +          tabButton('models', t('tabsModels'), modelCount))),
 +      body,
-+      footer)
++      footer,
++      state.hostPickerOpen
++        ? h(HostPicker, { state, t, onClose: () => runtime.closeHostPicker() })
++        : null)
 +
 +  }
 +
@@ -790,7 +1078,7 @@ index 0000000..10a9a8f
 +.dshRemoteLiteSection{display:flex;flex-direction:column;gap:12px;min-height:100%}
 +.dshRemoteLiteSectionHeading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
 +.dshRemoteLiteSectionHeading h2{margin:0;font-size:14px;font-weight:650}
-+.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}
++.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionTools{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
 +.dshRemoteLiteCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
 +.dshRemoteLiteCard{display:flex;flex-direction:column;min-width:0;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1);overflow:hidden;transition:border-color .12s,box-shadow .12s,transform .12s}
 +.dshRemoteLiteCard:hover{border-color:color-mix(in srgb,var(--rl-brand) 25%,var(--rl-border));box-shadow:0 4px 14px color-mix(in srgb,#000 6%,transparent)}
@@ -889,8 +1177,68 @@ index 0000000..10a9a8f
 +@keyframes dshRemoteLiteSpin{to{transform:rotate(360deg)}}
 +@keyframes dshRemoteLitePulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
 +@keyframes dshRemoteLiteToastIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
++
++.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:226px minmax(0,1fr)}.dshRemoteLiteRoot.isChatting .dshRemoteLiteFooter{display:none}
++.dshRemoteLiteMain.isChat{padding:0;overflow:hidden;display:flex;min-height:0}
++.dshRemoteLiteHostChip{appearance:none;font:inherit;cursor:pointer;transition:border-color .12s,background .12s,color .12s}
++.dshRemoteLiteHostChip:hover{border-color:color-mix(in srgb,var(--rl-brand) 38%,var(--rl-border));color:var(--rl-text)}
++.dshRemoteLiteHostChevron{color:var(--rl-tertiary);font-size:10px;margin-left:1px}
++.dshRemoteLiteChat{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;flex:1 1 auto;background:var(--rl-bg)}
++.dshRemoteLiteChatHeader{flex:0 0 auto;display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 42%,var(--rl-bg))}
++.dshRemoteLiteChatTitle{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 140px}
++.dshRemoteLiteChatTitle strong{min-width:0;font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteChatModel{height:28px;max-width:220px;min-width:0;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
++.dshRemoteLiteChatScroll{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px 18px 10px;scrollbar-gutter:auto}
++.dshRemoteLiteChatMessages{display:flex;flex-direction:column;gap:12px;max-width:840px;margin:0 auto;width:100%}
++.dshRemoteLiteChatOlder{display:flex;align-items:center;justify-content:center;min-height:28px;margin:0 auto 12px;padding:0 10px;border:1px solid var(--rl-border);border-radius:8px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
++.dshRemoteLiteChatOlder:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteChatMessage{display:flex;min-width:0}
++.dshRemoteLiteChatMessage.isUser{justify-content:flex-end}
++.dshRemoteLiteChatMessage.isAssistant{justify-content:flex-start}
++.dshRemoteLiteChatBubble{max-width:min(86%,720px);min-width:0;display:flex;flex-direction:column;gap:5px;padding:9px 12px;border:1px solid var(--rl-border-soft);border-radius:12px;background:var(--rl-layer1);box-shadow:0 1px 2px rgba(0,0,0,.035)}
++.dshRemoteLiteChatMessage.isUser .dshRemoteLiteChatBubble{background:color-mix(in srgb,var(--rl-brand) 9%,var(--rl-layer1));border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);border-bottom-right-radius:4px}
++.dshRemoteLiteChatMessage.isAssistant .dshRemoteLiteChatBubble{border-bottom-left-radius:4px}
++.dshRemoteLiteChatMessage.isPending .dshRemoteLiteChatBubble{opacity:.7}
++.dshRemoteLiteChatBubbleText{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
++.dshRemoteLiteChatBubbleMeta{display:flex;align-items:center;gap:6px;color:var(--rl-tertiary);font-size:10px;justify-content:flex-end}
++.dshRemoteLiteChatBubbleMeta.isError{color:var(--rl-error)}
++.dshRemoteLiteChatReasoning{border-radius:7px;background:color-mix(in srgb,var(--rl-layer3) 55%,transparent);padding:5px 7px}
++.dshRemoteLiteChatReasoning summary{cursor:pointer;color:var(--rl-tertiary);font-size:11px;user-select:none}
++.dshRemoteLiteChatReasoning[open] summary{margin-bottom:4px}
++.dshRemoteLiteChatReasoning .dshRemoteLiteChatBubbleText{color:var(--rl-secondary);font-size:12px}
++.dshRemoteLiteChatTool{border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer2) 55%,transparent);padding:5px 8px;color:var(--rl-secondary);font-size:11px}
++.dshRemoteLiteChatTool summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteChatTool pre{margin:6px 0 0;max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--rl-tertiary);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
++.dshRemoteLiteChatTool.isError{border-color:color-mix(in srgb,var(--rl-error) 32%,transparent);color:var(--rl-error)}
++.dshRemoteLiteChatError{margin:8px auto;padding:8px 10px;max-width:100%;border:1px solid color-mix(in srgb,var(--rl-error) 30%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;overflow-wrap:anywhere}
++.dshRemoteLiteChatSystem{margin:0 auto;color:var(--rl-tertiary);font-size:10px;text-align:center}
++.dshRemoteLiteChatEmpty{display:flex;align-items:center;justify-content:center;min-height:160px;height:100%;color:var(--rl-tertiary);font-size:12px;text-align:center;padding:20px}
++.dshRemoteLiteChatTyping{display:flex;align-items:center;gap:7px;margin:4px auto 0;color:var(--rl-tertiary);font-size:11px}
++.dshRemoteLiteChatTyping i{width:6px;height:6px;border-radius:50%;background:var(--rl-brand);animation:dshRemoteLitePulse 1s ease-in-out infinite}
++.dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
++.dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
++.dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
++.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
++.dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
++.dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
++.dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
++.dshRemoteLiteHostPicker>header{flex:0 0 auto;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--rl-border-soft)}
++.dshRemoteLiteHostPicker>header strong{display:block;font-size:14px;font-weight:650}
++.dshRemoteLiteHostPicker>header p{margin:3px 0 0;color:var(--rl-secondary);font-size:11px;line-height:1.5}
++.dshRemoteLiteHostList{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 10px}
++.dshRemoteLiteHostRow{display:flex;align-items:center;gap:9px;min-width:0;padding:9px 8px;border:1px solid transparent;border-radius:9px}
++.dshRemoteLiteHostRow:hover{background:var(--rl-hover)}
++.dshRemoteLiteHostRow.isCurrent{border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);background:color-mix(in srgb,var(--rl-brand) 5%,transparent)}
++.dshRemoteLiteHostPulse{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--rl-tertiary)}
++.dshRemoteLiteHostPulse.isOnline{background:var(--rl-success);box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-success) 14%,transparent)}
++.dshRemoteLiteHostInfo{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:1px}
++.dshRemoteLiteHostInfo strong{min-width:0;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteHostInfo span{min-width:0;color:var(--rl-tertiary);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
++.dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
++
 +@media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}}
++@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 +.dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 +@media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 +`
@@ -1464,6 +1812,181 @@ index 0000000..2d1f167
 +  return index.models !== undefined && index.modelsFetchedAt !== undefined
 +    && Date.now() - index.modelsFetchedAt < maxAgeMs
 +}
+diff --git a/packages/plugin/src/client/lite/chat.ts b/packages/plugin/src/client/lite/chat.ts
+new file mode 100644
+index 0000000..444b71c
+--- /dev/null
++++ b/packages/plugin/src/client/lite/chat.ts
+@@ -0,0 +1,169 @@
++/**
++ * Basic transcript projection for Remote Lite.
++ *
++ * The official Web Chat owns rich Markdown, tool cards, approvals and file
++ * actions. This module deliberately reduces the Chat target snapshot to the
++ * few rows a remote user needs for a basic conversation: human input, assistant
++ * text/reasoning, tool status and terminal errors. It never copies session
++ * state; every row is derived from the live Chat snapshot on each publish.
++ */
++
++export type LiteChatRole = 'user' | 'assistant' | 'tool' | 'error' | 'system'
++
++export interface LiteChatMessage {
++  readonly key: string
++  readonly role: LiteChatRole
++  readonly text: string
++  readonly reasoning?: string
++  readonly time?: number
++  readonly status?: string
++  readonly interrupted?: boolean
++  readonly steering?: boolean
++}
++
++interface ChatSnapshotLike {
++  readonly order?: readonly unknown[]
++  readonly nodes?: { get?(key: string): unknown }
++}
++
++interface ChatNodeLike {
++  readonly key?: unknown
++  readonly kind?: unknown
++  readonly data?: unknown
++  readonly visibility?: unknown
++  readonly anchorSeq?: unknown
++}
++
++function record(value: unknown): Record<string, unknown> | undefined {
++  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
++}
++
++function textOf(value: unknown): string {
++  return typeof value === 'string' ? value : ''
++}
++
++/** Flatten the text blocks of a user/tool content array, keeping attachment placeholders. */
++export function contentText(content: unknown): string {
++  if (!Array.isArray(content)) return ''
++  const parts: string[] = []
++  for (const block of content) {
++    const item = record(block)
++    if (item === undefined) continue
++    const type = textOf(item.type)
++    if (type === 'text') {
++      const text = textOf(item.text)
++      if (text !== '') parts.push(text)
++      continue
++    }
++    if (type === 'image') {
++      parts.push('[图片]')
++      continue
++    }
++    if (type === 'file') {
++      const attachment = record(item.attachment)
++      const name = textOf(attachment?.name) || textOf(item.name)
++      parts.push(name === '' ? '[文件]' : `[文件: ${name}]`)
++      continue
++    }
++    if (type !== '') parts.push(`[${type}]`)
++  }
++  return parts.join('\n').trim()
++}
++
++function toolMessage(node: ChatNodeLike, data: Record<string, unknown>): LiteChatMessage | undefined {
++  const root = record(data.root)
++  if (root === undefined) return undefined
++  const name = textOf(root.name) || textOf(root.toolName) || '工具'
++  const result = contentText(root.content)
++  const args = textOf(root.argsRaw)
++  const running = textOf(root.kind) !== 'tool-result'
++  const title = running ? `工具 · ${name}（运行中）` : `工具 · ${name}`
++  const body = result !== '' ? result : args !== '' ? args : running ? '正在执行…' : '已完成'
++  return {
++    key: textOf(node.key) || `tool:${name}`,
++    role: 'tool',
++    text: `${title}\n${body}`,
++    ...(typeof root.time === 'number' ? { time: root.time } : {}),
++    ...(typeof root.isError === 'boolean' && root.isError ? { status: 'error' } : {}),
++  }
++}
++
++export function extractChatMessages(snapshot: unknown): LiteChatMessage[] {
++  const chat = record(snapshot) as ChatSnapshotLike | undefined
++  if (chat === undefined || !Array.isArray(chat.order) || chat.nodes?.get === undefined) return []
++  const messages: LiteChatMessage[] = []
++  for (const rawKey of chat.order) {
++    if (typeof rawKey !== 'string') continue
++    const rawNode = chat.nodes.get(rawKey)
++    if (rawNode === undefined) continue
++    const node = record(rawNode) as ChatNodeLike | undefined
++    if (node === undefined || node.visibility === 'hidden') continue
++    const kind = textOf(node.kind)
++    const data = record(node.data)
++    if (data === undefined) continue
++    const key = textOf(node.key) || rawKey
++    const time = typeof data.time === 'number' ? data.time : undefined
++    switch (kind) {
++      case 'user':
++      case 'steering': {
++        const text = contentText(data.content)
++        if (text === '') continue
++        messages.push({
++          key,
++          role: 'user',
++          text,
++          ...(time === undefined ? {} : { time }),
++          ...(kind === 'steering' ? { steering: true } : {}),
++        })
++        break
++      }
++      case 'assistant-step': {
++        const blocks = Array.isArray(data.blocks) ? data.blocks : []
++        const textParts: string[] = []
++        const reasoningParts: string[] = []
++        for (const block of blocks) {
++          const item = record(block)
++          if (item?.kind === 'text') textParts.push(textOf(item.text))
++          else if (item?.kind === 'reasoning') reasoningParts.push(textOf(item.text))
++        }
++        const text = textParts.join('\n').trim()
++        const reasoning = reasoningParts.join('\n').trim()
++        if (text === '' && reasoning === '') continue
++        messages.push({
++          key,
++          role: 'assistant',
++          text,
++          ...(reasoning === '' ? {} : { reasoning }),
++          ...(time === undefined ? {} : { time }),
++          ...(textOf(data.status) === '' ? {} : { status: textOf(data.status) }),
++          ...(data.interrupted === true ? { interrupted: true } : {}),
++        })
++        break
++      }
++      case 'tool-call': {
++        const message = toolMessage(node, data)
++        if (message !== undefined) messages.push(message)
++        break
++      }
++      case 'turn-error': {
++        const text = textOf(data.message) || '本轮执行失败'
++        messages.push({ key, role: 'error', text, ...(time === undefined ? {} : { time }) })
++        break
++      }
++      case 'compaction': {
++        messages.push({ key, role: 'system', text: '上下文已压缩', ...(time === undefined ? {} : { time }) })
++        break
++      }
++      default:
++        break
++    }
++  }
++  return messages
++}
++
++export function resultErrorMessage(result: unknown): string | undefined {
++  const value = record(result)
++  if (value === undefined || value.ok !== false) return undefined
++  const error = record(value.error)
++  return textOf(error?.message) || textOf(value.message) || '请求失败'
++}
 diff --git a/packages/plugin/src/client/lite/file-cache.ts b/packages/plugin/src/client/lite/file-cache.ts
 new file mode 100644
 index 0000000..1052e07
@@ -1787,10 +2310,10 @@ index 0000000..fa86d4f
 +}
 diff --git a/packages/plugin/src/client/lite/runtime.ts b/packages/plugin/src/client/lite/runtime.ts
 new file mode 100644
-index 0000000..92e29a9
+index 0000000..4db3d84
 --- /dev/null
 +++ b/packages/plugin/src/client/lite/runtime.ts
-@@ -0,0 +1,1111 @@
+@@ -0,0 +1,1525 @@
 +/**
 + * Remote Lite runtime: one cache, one idle pump and one selection model shared
 + * by the page and the deliverables menu.
@@ -1815,6 +2338,7 @@ index 0000000..92e29a9
 +} from './cache.js'
 +import { CacheScheduler } from './scheduler.js'
 +import { fileNameOf, LiteFileCache } from './file-cache.js'
++import { extractChatMessages, resultErrorMessage, type LiteChatMessage } from './chat.js'
 +import { messageFileAttachment, messageFilePath } from '../../message-file-attachment.js'
 +import { openListedSession } from '../task-notifications.js'
 +
@@ -1836,6 +2360,13 @@ index 0000000..92e29a9
 +  readonly detailLoading: boolean
 +  readonly pendingModel: LitePendingModel | undefined
 +  readonly modelLoading: boolean
++  readonly chatOpen: boolean
++  readonly chat: LiteChatState | undefined
++  readonly hostPickerOpen: boolean
++  readonly hosts: readonly RemoteDeviceLike[]
++  readonly hostsLoading: boolean
++  readonly hostsError: string | undefined
++  readonly connectingHost: string | undefined
 +}
 +
 +export interface LitePendingModel {
@@ -1851,6 +2382,35 @@ index 0000000..92e29a9
 +  readonly kind: 'info' | 'success' | 'error'
 +}
 +
++export interface LitePendingUser {
++  readonly id: number
++  readonly text: string
++  readonly time: number
++}
++
++export interface LiteChatState {
++  readonly sessionId: string
++  readonly loading: boolean
++  readonly error?: string
++  readonly messages: readonly LiteChatMessage[]
++  readonly pending: readonly LitePendingUser[]
++  readonly running: boolean
++  readonly blank: boolean
++  readonly hasMore: boolean
++  readonly openState: string
++  readonly sending: boolean
++  readonly stopping: boolean
++}
++
++export interface RemoteDeviceLike {
++  readonly deviceId: string
++  readonly name: string
++  readonly platform?: string
++  readonly online?: boolean
++  readonly clientVersion?: string
++  readonly harnessVersion?: string
++}
++
 +interface SnapshotSource<T> {
 +  getSnapshot(): T
 +  subscribe(listener: () => void): () => void
@@ -1863,7 +2423,13 @@ index 0000000..92e29a9
 +
 +export interface LiteDeps {
 +  readonly workspaces: { readonly list: SnapshotSource<Record<string, unknown>>; connectWorkspace?(id: string): Promise<unknown> }
-+  readonly sessions: { readonly list: SnapshotSource<Record<string, unknown>>; refresh?(): Promise<void>; refreshProjections?(id: string): Promise<void>; retain?(id: string, options: Record<string, unknown>): unknown }
++  readonly sessions: {
++    readonly list: SnapshotSource<Record<string, unknown>>
++    refresh?(): Promise<void>
++    refreshProjections?(id: string): Promise<void>
++    retain?(id: string, options: Record<string, unknown>): unknown
++    create?(options: Record<string, unknown>): Promise<string>
++  }
 +  readonly remote: () => RemoteNamespaceLike | undefined
 +  readonly modelDirectories: () => unknown
 +  readonly uiWorkspace: () => UiWorkspaceLike | undefined
@@ -1871,6 +2437,11 @@ index 0000000..92e29a9
 +  readonly layout: () => LayoutLike | undefined
 +  readonly statusFeed: StatusFeedLike
 +  readonly locale: { getLocale(): { active: string } }
++  /** Root control route used for the original plugin's host discovery and mode switch. */
++  readonly control?: <T>(endpoint: string, payload?: unknown) => Promise<T>
++  /** Opens the original Remote popup for login, pairing and authorization. */
++  readonly openRemote?: () => void
++  readonly isHostcTunnel?: boolean
 +  readonly portal?: unknown
 +}
 +
@@ -1891,16 +2462,34 @@ index 0000000..92e29a9
 +}
 +
 +export interface UiConversationLike {
-+  binding?(sessionId: string): {
-+    target?(name: 'chat'): {
-+      getSnapshot?(): { nodes?: { values?: () => Iterable<unknown> } } | undefined
-+    } | undefined
++  binding?(source: unknown): {
++    target?(name: 'chat'): SnapshotSource<unknown> | undefined
 +  } | undefined
 +}
 +
 +export interface LayoutLike {
 +  selectPanel?(id: string | null): void
 +  panelInfo?: SnapshotSource<{ activePanelId?: string }>
++}
++
++interface SessionSnapshotLike {
++  readonly running?: boolean
++  readonly blank?: boolean
++  readonly hasMore?: boolean
++  readonly openState?: string
++  readonly openError?: { message?: string } | null
++}
++
++interface RetainedSessionLike {
++  readonly ready: Promise<unknown>
++  readonly binding: {
++    readonly session: SnapshotSource<SessionSnapshotLike> & {
++      prompt?(content: readonly unknown[], mode: 'queue' | 'steer'): Promise<unknown>
++      cancel?(): Promise<unknown>
++      loadOlder?(): Promise<void>
++    }
++  }
++  release(): void
 +}
 +
 +export interface SchedulerView {
@@ -1915,6 +2504,7 @@ index 0000000..92e29a9
 +
 +const MAX_PREFETCH_SESSIONS = 600
 +const MAX_RECENT_PRIORITY = 40
++const LITE_REOPEN_KEY = 'dsh-remote-lite:reopen'
 +
 +export class RemoteLiteRuntime {
 +  readonly cache = new LiteCache()
@@ -1928,6 +2518,12 @@ index 0000000..92e29a9
 +  private readonly toastItems: LiteToast[] = []
 +  private toastSequence = 0
 +  private modelGeneration = 0
++  private chatGeneration = 0
++  private chatRef: RetainedSessionLike | undefined
++  private chatTarget: SnapshotSource<unknown> | undefined
++  private chatUnsubscribe: (() => void) | undefined
++  private chatSessionUnsubscribe: (() => void) | undefined
++  private chatPendingSequence = 0
 +  private state: LiteUiState
 +  private readonly sessionsByHost = new Map<string, LiteSession[]>()
 +  private readonly workspacesByHost = new Map<string, LiteWorkspace[]>()
@@ -1961,6 +2557,13 @@ index 0000000..92e29a9
 +      detailLoading: false,
 +      pendingModel: undefined,
 +      modelLoading: false,
++      chatOpen: false,
++      chat: undefined,
++      hostPickerOpen: false,
++      hosts: [],
++      hostsLoading: false,
++      hostsError: undefined,
++      connectingHost: undefined,
 +    }
 +  }
 +
@@ -2020,6 +2623,7 @@ index 0000000..92e29a9
 +    const initial = this.deps.statusFeed.getSnapshot()
 +    this.onStatus(initial ?? this.fallbackStatus())
 +    this.cache.flushAll()
++    this.scheduleReopen()
 +  }
 +
 +  dispose(): void {
@@ -2029,6 +2633,7 @@ index 0000000..92e29a9
 +      try { dispose() } catch { /* already detached */ }
 +    }
 +    this.disposers.length = 0
++    this.releaseChat()
 +    this.observer?.disconnect()
 +    if (this.syncTimer !== undefined) clearTimeout(this.syncTimer)
 +    if (this.scanTimer !== undefined) clearTimeout(this.scanTimer)
@@ -2055,6 +2660,7 @@ index 0000000..92e29a9
 +    const origin = typeof location === 'undefined' ? 'local' : location.origin
 +    const hostKey = hostKeyOf(status, origin)
 +    const changedHost = hostKey !== this.state.hostKey
++    if (changedHost) this.releaseChat()
 +    this.patch({
 +      status,
 +      online: isOnlineStatus(status),
@@ -2065,6 +2671,12 @@ index 0000000..92e29a9
 +        detail: undefined,
 +        detailLoading: false,
 +        pendingModel: undefined,
++        chatOpen: false,
++        chat: undefined,
++        hostPickerOpen: false,
++        hosts: [],
++        hostsError: undefined,
++        connectingHost: undefined,
 +      } : {}),
 +    })
 +    if (changedHost) {
@@ -2119,9 +2731,32 @@ index 0000000..92e29a9
 +    if (layout?.selectPanel !== undefined) layout.selectPanel(null)
 +  }
 +
++  /**
++   * A Host switch reloads the whole DSH Web page just like the original Remote
++   * popup. The flag makes the page return to Lite instead of dropping the user
++   * back into the conversation view.
++   */
++  private scheduleReopen(): void {
++    let flagged = false
++    try { flagged = sessionStorage.getItem(LITE_REOPEN_KEY) === '1' } catch { /* storage may be blocked */ }
++    if (!flagged) return
++    let tries = 0
++    const tick = (): void => {
++      if (this.disposed) return
++      if (this.open()) {
++        try { sessionStorage.removeItem(LITE_REOPEN_KEY) } catch { /* storage may be blocked */ }
++        return
++      }
++      tries += 1
++      if (tries < 60) setTimeout(tick, 50)
++    }
++    setTimeout(tick, 40)
++  }
++
 +  // ---- page actions -------------------------------------------------------
 +
 +  setTab(tab: LiteTab): void {
++    if (this.state.chatOpen) this.closeChat()
 +    this.patch({ tab })
 +    if (tab === 'models' && this.cache.read(this.state.hostKey).models === undefined) {
 +      void this.loadModels(false)
@@ -2137,25 +2772,36 @@ index 0000000..92e29a9
 +  }
 +
 +  selectWorkspace(workspaceId: string | undefined): void {
++    if (this.state.chatOpen) this.closeChat()
 +    this.patch({ selectedWorkspaceId: workspaceId, tab: 'sessions' })
 +    this.enqueueDetails(false)
 +  }
 +
 +  selectSession(sessionId: string | undefined): void {
++    if (sessionId === undefined) this.closeChat()
++    if (sessionId !== undefined && this.state.chatOpen
++      && this.state.selectedSessionId === sessionId
++      && this.state.chat?.sessionId === sessionId) {
++      this.patch({ detail: this.cache.peekDetail(this.state.hostKey, sessionId), detailLoading: false })
++      return
++    }
 +    const detail = sessionId === undefined ? undefined : this.cache.peekDetail(this.state.hostKey, sessionId)
 +    this.patch({
 +      selectedSessionId: sessionId,
 +      detail,
 +      detailLoading: sessionId !== undefined && detail === undefined,
 +      pendingModel: undefined,
++      ...(sessionId === undefined ? {} : { chatOpen: true }),
 +    })
 +    if (sessionId === undefined) return
++    void this.openChat(sessionId)
 +    void this.loadDetail(sessionId)
 +    this.enqueueFilesForSession(sessionId, 1)
 +  }
 +
 +  async openSession(sessionId: string): Promise<void> {
-+    this.patch({ selectedSessionId: sessionId })
++    this.releaseChat()
++    this.patch({ selectedSessionId: sessionId, chatOpen: false, chat: undefined })
 +    try {
 +      await openListedSession(
 +        sessionId,
@@ -2169,6 +2815,7 @@ index 0000000..92e29a9
 +  }
 +
 +  async openWorkspace(workspaceId: string): Promise<void> {
++    if (this.state.chatOpen) this.closeChat()
 +    this.patch({ selectedWorkspaceId: workspaceId })
 +    try {
 +      const ui = this.deps.uiWorkspace()
@@ -2178,6 +2825,276 @@ index 0000000..92e29a9
 +      else throw new Error('Workspace navigation unavailable')
 +    } catch {
 +      this.toast(this.text('openFailed'), 'error')
++    }
++  }
++
++  // ---- basic chat ---------------------------------------------------------
++
++  private emptyChat(sessionId: string): LiteChatState {
++    return {
++      sessionId,
++      loading: true,
++      messages: [],
++      pending: [],
++      running: false,
++      blank: false,
++      hasMore: false,
++      openState: 'loading',
++      sending: false,
++      stopping: false,
++    }
++  }
++
++  /** Create a blank Session in the selected workspace and open its chat. */
++  async createSession(): Promise<void> {
++    const create = this.deps.sessions.create
++    if (create === undefined) {
++      this.toast(this.text('chatUnavailable'), 'error')
++      return
++    }
++    const workspaceId = this.state.selectedWorkspaceId
++      ?? this.cache.read(this.state.hostKey).workspaces[0]?.workspaceId
++    if (workspaceId === undefined) {
++      this.toast(this.text('noWorkspaces'), 'error')
++      return
++    }
++    try {
++      const sessionId = await create.call(this.deps.sessions, { workspaceId })
++      await this.deps.sessions.refresh?.()
++      this.selectWorkspace(workspaceId)
++      this.selectSession(sessionId)
++    } catch (error) {
++      this.toast(`${this.text('newSessionFailed')} ${errorMessage(error)}`.trim(), 'error')
++    }
++  }
++
++  /** Open the selected Session in Lite's local chat view and load its history. */
++  async openChat(sessionId: string): Promise<void> {
++    this.releaseChat()
++    const generation = this.chatGeneration
++    this.patch({ chatOpen: true, chat: this.emptyChat(sessionId) })
++    try {
++      if (this.deps.sessions.retain === undefined) throw new Error(this.text('chatUnavailable'))
++      const reference = this.deps.sessions.retain(sessionId, {
++        source: 'remoteLiteChat',
++        connection: true,
++        facets: { conversation: true },
++      }) as RetainedSessionLike
++      this.chatRef = reference
++      await reference.ready
++      if (this.disposed || generation !== this.chatGeneration) {
++        reference.release()
++        return
++      }
++      const binding = this.deps.uiConversation()?.binding?.(reference.binding)
++      const target = binding?.target?.('chat')
++      if (target === undefined) throw new Error(this.text('chatUnavailable'))
++      this.chatTarget = target
++      this.chatUnsubscribe = target.subscribe(() => this.syncChat())
++      this.chatSessionUnsubscribe = reference.binding.session.subscribe(() => this.syncChat())
++      this.syncChat()
++    } catch (error) {
++      if (generation !== this.chatGeneration || this.disposed) return
++      const current = this.state.chat
++      if (current !== undefined && current.sessionId === sessionId) {
++        this.patch({
++          chat: { ...current, loading: false, error: errorMessage(error), openState: 'error' },
++        })
++      }
++    }
++  }
++
++  private syncChat(): void {
++    const reference = this.chatRef
++    const current = this.state.chat
++    if (reference === undefined || current === undefined || this.disposed) return
++    const session = reference.binding.session.getSnapshot()
++    const snapshot = this.chatTarget?.getSnapshot()
++    const messages = extractChatMessages(snapshot)
++    const pending = current.pending.filter(item => !messages.some(message =>
++      message.role === 'user'
++      && message.text.trim() === item.text.trim()
++      && (message.time === undefined || message.time >= item.time - 5_000)))
++    const openError = session.openError?.message
++    this.patch({
++      chat: {
++        ...current,
++        loading: false,
++        error: openError,
++        messages,
++        pending,
++        running: session.running === true,
++        blank: session.blank === true,
++        hasMore: session.hasMore === true,
++        openState: typeof session.openState === 'string' ? session.openState : current.openState,
++      },
++    })
++  }
++
++  /** Send plain text to the open Session. The bubble paints before the Host answers. */
++  async sendChat(text: string): Promise<void> {
++    const value = text.trim()
++    const reference = this.chatRef
++    const current = this.state.chat
++    if (value === '' || reference === undefined || current === undefined) return
++    if (this.deps.isHostcTunnel === true) {
++      // A hostc page is the Host's own Web UI; the original Remote channel is not
++      // the carrier there, but the local Session prompt still goes through the
++      // official gateway. Keep it enabled unless the binding is absent.
++    }
++    const pending: LitePendingUser = {
++      id: ++this.chatPendingSequence,
++      text: value,
++      time: Date.now(),
++    }
++    this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: true } })
++    try {
++      const prompt = reference.binding.session.prompt
++      if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
++      const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
++      const failure = resultErrorMessage(result)
++      if (failure !== undefined) throw new Error(failure)
++      const latest = this.state.chat
++      if (latest !== undefined) this.patch({ chat: { ...latest, sending: false } })
++      this.syncChat()
++    } catch (error) {
++      const latest = this.state.chat
++      if (latest !== undefined) {
++        this.patch({
++          chat: {
++            ...latest,
++            pending: latest.pending.filter(item => item.id !== pending.id),
++            sending: false,
++          },
++        })
++      }
++      this.toast(`${this.text('chatSendFailed')} ${errorMessage(error)}`.trim(), 'error')
++      throw error
++    }
++  }
++
++  async stopChat(): Promise<void> {
++    const reference = this.chatRef
++    const current = this.state.chat
++    if (reference === undefined || current === undefined || current.stopping) return
++    this.patch({ chat: { ...current, stopping: true } })
++    try {
++      const cancel = reference.binding.session.cancel
++      if (cancel === undefined) throw new Error(this.text('chatUnavailable'))
++      const result = await cancel.call(reference.binding.session)
++      const failure = resultErrorMessage(result)
++      if (failure !== undefined) throw new Error(failure)
++      this.toast(this.text('chatStopped'), 'success')
++    } catch (error) {
++      this.toast(`${this.text('chatStopFailed')} ${errorMessage(error)}`.trim(), 'error')
++    } finally {
++      const latest = this.state.chat
++      if (latest !== undefined) this.patch({ chat: { ...latest, stopping: false } })
++      this.syncChat()
++    }
++  }
++
++  async loadOlderChat(): Promise<void> {
++    const reference = this.chatRef
++    if (reference === undefined) return
++    try {
++      await reference.binding.session.loadOlder?.()
++      this.syncChat()
++    } catch (error) {
++      this.toast(`${this.text('chatHistoryFailed')} ${errorMessage(error)}`.trim(), 'error')
++    }
++  }
++
++  closeChat(): void {
++    this.releaseChat()
++    this.patch({ chatOpen: false, chat: undefined })
++  }
++
++  private releaseChat(): void {
++    this.chatGeneration += 1
++    this.chatUnsubscribe?.()
++    this.chatSessionUnsubscribe?.()
++    this.chatUnsubscribe = undefined
++    this.chatSessionUnsubscribe = undefined
++    this.chatTarget = undefined
++    const reference = this.chatRef
++    this.chatRef = undefined
++    try { reference?.release() } catch { /* already released */ }
++  }
++
++  // ---- Host picker --------------------------------------------------------
++
++  openHostPicker(): void {
++    this.patch({ hostPickerOpen: true })
++    void this.loadHosts(false)
++  }
++
++  closeHostPicker(): void {
++    this.patch({ hostPickerOpen: false })
++  }
++
++  async loadHosts(force: boolean): Promise<void> {
++    if (this.deps.isHostcTunnel === true) {
++      this.patch({
++        hosts: [],
++        hostsLoading: false,
++        hostsError: this.text('hostsTunnelHint'),
++      })
++      return
++    }
++    if (this.state.hostsLoading && !force) return
++    if (this.deps.control === undefined) {
++      this.patch({ hostsLoading: false, hostsError: this.text('hostsUnavailable') })
++      return
++    }
++    this.patch({ hostsLoading: true, hostsError: undefined })
++    try {
++      const devices = await this.deps.control<RemoteDeviceLike[]>('devices')
++      const hosts = Array.isArray(devices)
++        ? devices.filter((device): device is RemoteDeviceLike =>
++          typeof device === 'object' && device !== null
++          && typeof (device as RemoteDeviceLike).deviceId === 'string'
++          && typeof (device as RemoteDeviceLike).name === 'string')
++        : []
++      this.patch({ hosts, hostsLoading: false })
++    } catch (error) {
++      this.patch({
++        hostsLoading: false,
++        hostsError: `${this.text('hostsAuthHint')} ${errorMessage(error)}`.trim(),
++      })
++    }
++  }
++
++  openRemoteLogin(): void {
++    this.patch({ hostPickerOpen: false })
++    try { this.deps.openRemote?.() } catch { /* the original popup may be unavailable */ }
++  }
++
++  async connectHost(deviceId: string | undefined): Promise<void> {
++    if (this.state.connectingHost !== undefined) return
++    if (this.deps.isHostcTunnel === true) {
++      this.toast(this.text('hostsTunnelHint'), 'error')
++      return
++    }
++    if (this.deps.control === undefined) {
++      this.toast(this.text('hostsUnavailable'), 'error')
++      return
++    }
++    const connecting = deviceId ?? 'local'
++    this.patch({ connectingHost: connecting, hostsError: undefined })
++    try {
++      await this.deps.control('mode.set', deviceId === undefined
++        ? { mode: 'local' }
++        : { mode: 'remote', targetDeviceId: deviceId })
++      try { sessionStorage.setItem(LITE_REOPEN_KEY, '1') } catch { /* storage may be blocked */ }
++      this.patch({ hostPickerOpen: false })
++      if (typeof location !== 'undefined') location.reload()
++    } catch (error) {
++      this.patch({
++        connectingHost: undefined,
++        hostsError: `${this.text('hostsConnectFailed')} ${errorMessage(error)}`.trim(),
++      })
++      this.toast(`${this.text('hostsConnectFailed')} ${errorMessage(error)}`.trim(), 'error')
 +    }
 +  }
 +
@@ -2704,6 +3621,16 @@ index 0000000..92e29a9
 +    archive: '归档', archived: '已归档', pinned: '置顶', copyPath: '复制路径', copied: '已复制。',
 +    searchModels: '搜索模型', providerFailures: '部分提供方读取失败', noMatch: '没有匹配结果。', retry: '重试',
 +    close: '关闭', closeLabel: '关闭轻量界面', openLite: '轻量界面', backToChat: '返回对话',
++    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
++    chatSendFailed: '发送失败。', chatStopped: '已请求停止本轮。', chatStopFailed: '停止失败。', chatHistoryFailed: '加载更早历史失败。',
++    chatPlaceholder: '输入消息，Enter 发送，Shift+Enter 换行…', chatSend: '发送', chatStop: '停止', chatBack: '返回会话列表',
++    chatOlder: '加载更早的消息', chatReasoning: '思考过程', chatThinking: '正在思考…', chatPending: '发送中',
++    chatFull: '完整界面', chatNoSession: '先选择一个会话。', chatOnlyText: '基础模式仅发送文本消息。',
++    switchHost: '切换主机', hostsTitle: '选择远程主机', hostsHint: '远程主机列表由原插件的设备发现提供。',
++    hostsLocal: '本机', hostsCurrent: '当前', hostsConnect: '连接', hostsConnecting: '连接中…', hostsLogin: '登录 / 配对远程账号',
++    hostsRefresh: '刷新主机', hostsEmpty: '没有发现可用的远程主机。', hostsAuthHint: '需要先在原 Remote 面板登录或完成设备配对。',
++    hostsUnavailable: '主机发现服务不可用。', hostsTunnelHint: '当前页面通过远程 Web 隧道打开，不能在此切换 Host。',
++    hostsConnectFailed: '连接主机失败。', hostsClose: '关闭', hostOnline: '在线', hostOffline: '离线',
 +  },
 +} as Record<LiteTextKey, string>
 +
@@ -2741,6 +3668,16 @@ index 0000000..92e29a9
 +  archive: 'Archive', archived: 'Archived', pinned: 'Pinned', copyPath: 'Copy path', copied: 'Copied.',
 +  searchModels: 'Search models', providerFailures: 'Some providers failed', noMatch: 'No matches.', retry: 'Retry',
 +  close: 'Close', closeLabel: 'Close Remote Lite', openLite: 'Lite UI', backToChat: 'Back to conversation',
++  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
++  chatSendFailed: 'Could not send.', chatStopped: 'Stop requested.', chatStopFailed: 'Could not stop.', chatHistoryFailed: 'Could not load older history.',
++  chatPlaceholder: 'Send a message. Enter sends, Shift+Enter adds a line…', chatSend: 'Send', chatStop: 'Stop', chatBack: 'Back to sessions',
++  chatOlder: 'Load older messages', chatReasoning: 'Reasoning', chatThinking: 'Thinking…', chatPending: 'Sending',
++  chatFull: 'Full UI', chatNoSession: 'Select a session first.', chatOnlyText: 'Basic mode sends text only.',
++  switchHost: 'Switch Host', hostsTitle: 'Choose a Remote Host', hostsHint: 'The Host list comes from the original plugin’s device discovery.',
++  hostsLocal: 'This device', hostsCurrent: 'Current', hostsConnect: 'Connect', hostsConnecting: 'Connecting…', hostsLogin: 'Sign in / pair account',
++  hostsRefresh: 'Refresh Hosts', hostsEmpty: 'No Remote Hosts found.', hostsAuthHint: 'Sign in or complete device pairing in the original Remote panel first.',
++  hostsUnavailable: 'Host discovery is unavailable.', hostsTunnelHint: 'This page runs through the Remote Web tunnel and cannot switch Hosts.',
++  hostsConnectFailed: 'Could not connect to the Host.', hostsClose: 'Close', hostOnline: 'Online', hostOffline: 'Offline',
 +}
 +
 +function isRecord(value: unknown): value is Record<string, unknown> {

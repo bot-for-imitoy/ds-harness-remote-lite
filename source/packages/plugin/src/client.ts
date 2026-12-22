@@ -495,6 +495,9 @@ window.__ModuleLoader__.load({
         layout: () => ctx.get('layout') as never,
         statusFeed,
         locale: ctx.locale,
+        control,
+        openRemote,
+        isHostcTunnel,
         portal,
       }, clientModuleId)
       ctx.effect(() => () => remoteLite.dispose(), 'ds-harness-remote: lite runtime')

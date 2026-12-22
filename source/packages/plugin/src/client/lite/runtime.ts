@@ -22,6 +22,7 @@ import {
 } from './cache.js'
 import { CacheScheduler } from './scheduler.js'
 import { fileNameOf, LiteFileCache } from './file-cache.js'
+import { extractChatMessages, resultErrorMessage, type LiteChatMessage } from './chat.js'
 import { messageFileAttachment, messageFilePath } from '../../message-file-attachment.js'
 import { openListedSession } from '../task-notifications.js'
 
@@ -43,6 +44,13 @@ export interface LiteUiState {
   readonly detailLoading: boolean
   readonly pendingModel: LitePendingModel | undefined
   readonly modelLoading: boolean
+  readonly chatOpen: boolean
+  readonly chat: LiteChatState | undefined
+  readonly hostPickerOpen: boolean
+  readonly hosts: readonly RemoteDeviceLike[]
+  readonly hostsLoading: boolean
+  readonly hostsError: string | undefined
+  readonly connectingHost: string | undefined
 }
 
 export interface LitePendingModel {
@@ -58,6 +66,35 @@ export interface LiteToast {
   readonly kind: 'info' | 'success' | 'error'
 }
 
+export interface LitePendingUser {
+  readonly id: number
+  readonly text: string
+  readonly time: number
+}
+
+export interface LiteChatState {
+  readonly sessionId: string
+  readonly loading: boolean
+  readonly error?: string
+  readonly messages: readonly LiteChatMessage[]
+  readonly pending: readonly LitePendingUser[]
+  readonly running: boolean
+  readonly blank: boolean
+  readonly hasMore: boolean
+  readonly openState: string
+  readonly sending: boolean
+  readonly stopping: boolean
+}
+
+export interface RemoteDeviceLike {
+  readonly deviceId: string
+  readonly name: string
+  readonly platform?: string
+  readonly online?: boolean
+  readonly clientVersion?: string
+  readonly harnessVersion?: string
+}
+
 interface SnapshotSource<T> {
   getSnapshot(): T
   subscribe(listener: () => void): () => void
@@ -70,7 +107,13 @@ interface StatusFeedLike {
 
 export interface LiteDeps {
   readonly workspaces: { readonly list: SnapshotSource<Record<string, unknown>>; connectWorkspace?(id: string): Promise<unknown> }
-  readonly sessions: { readonly list: SnapshotSource<Record<string, unknown>>; refresh?(): Promise<void>; refreshProjections?(id: string): Promise<void>; retain?(id: string, options: Record<string, unknown>): unknown }
+  readonly sessions: {
+    readonly list: SnapshotSource<Record<string, unknown>>
+    refresh?(): Promise<void>
+    refreshProjections?(id: string): Promise<void>
+    retain?(id: string, options: Record<string, unknown>): unknown
+    create?(options: Record<string, unknown>): Promise<string>
+  }
   readonly remote: () => RemoteNamespaceLike | undefined
   readonly modelDirectories: () => unknown
   readonly uiWorkspace: () => UiWorkspaceLike | undefined
@@ -78,6 +121,11 @@ export interface LiteDeps {
   readonly layout: () => LayoutLike | undefined
   readonly statusFeed: StatusFeedLike
   readonly locale: { getLocale(): { active: string } }
+  /** Root control route used for the original plugin's host discovery and mode switch. */
+  readonly control?: <T>(endpoint: string, payload?: unknown) => Promise<T>
+  /** Opens the original Remote popup for login, pairing and authorization. */
+  readonly openRemote?: () => void
+  readonly isHostcTunnel?: boolean
   readonly portal?: unknown
 }
 
@@ -98,16 +146,34 @@ export interface UiWorkspaceLike {
 }
 
 export interface UiConversationLike {
-  binding?(sessionId: string): {
-    target?(name: 'chat'): {
-      getSnapshot?(): { nodes?: { values?: () => Iterable<unknown> } } | undefined
-    } | undefined
+  binding?(source: unknown): {
+    target?(name: 'chat'): SnapshotSource<unknown> | undefined
   } | undefined
 }
 
 export interface LayoutLike {
   selectPanel?(id: string | null): void
   panelInfo?: SnapshotSource<{ activePanelId?: string }>
+}
+
+interface SessionSnapshotLike {
+  readonly running?: boolean
+  readonly blank?: boolean
+  readonly hasMore?: boolean
+  readonly openState?: string
+  readonly openError?: { message?: string } | null
+}
+
+interface RetainedSessionLike {
+  readonly ready: Promise<unknown>
+  readonly binding: {
+    readonly session: SnapshotSource<SessionSnapshotLike> & {
+      prompt?(content: readonly unknown[], mode: 'queue' | 'steer'): Promise<unknown>
+      cancel?(): Promise<unknown>
+      loadOlder?(): Promise<void>
+    }
+  }
+  release(): void
 }
 
 export interface SchedulerView {
@@ -122,6 +188,7 @@ export interface SchedulerView {
 
 const MAX_PREFETCH_SESSIONS = 600
 const MAX_RECENT_PRIORITY = 40
+const LITE_REOPEN_KEY = 'dsh-remote-lite:reopen'
 
 export class RemoteLiteRuntime {
   readonly cache = new LiteCache()
@@ -135,6 +202,12 @@ export class RemoteLiteRuntime {
   private readonly toastItems: LiteToast[] = []
   private toastSequence = 0
   private modelGeneration = 0
+  private chatGeneration = 0
+  private chatRef: RetainedSessionLike | undefined
+  private chatTarget: SnapshotSource<unknown> | undefined
+  private chatUnsubscribe: (() => void) | undefined
+  private chatSessionUnsubscribe: (() => void) | undefined
+  private chatPendingSequence = 0
   private state: LiteUiState
   private readonly sessionsByHost = new Map<string, LiteSession[]>()
   private readonly workspacesByHost = new Map<string, LiteWorkspace[]>()
@@ -168,6 +241,13 @@ export class RemoteLiteRuntime {
       detailLoading: false,
       pendingModel: undefined,
       modelLoading: false,
+      chatOpen: false,
+      chat: undefined,
+      hostPickerOpen: false,
+      hosts: [],
+      hostsLoading: false,
+      hostsError: undefined,
+      connectingHost: undefined,
     }
   }
 
@@ -227,6 +307,7 @@ export class RemoteLiteRuntime {
     const initial = this.deps.statusFeed.getSnapshot()
     this.onStatus(initial ?? this.fallbackStatus())
     this.cache.flushAll()
+    this.scheduleReopen()
   }
 
   dispose(): void {
@@ -236,6 +317,7 @@ export class RemoteLiteRuntime {
       try { dispose() } catch { /* already detached */ }
     }
     this.disposers.length = 0
+    this.releaseChat()
     this.observer?.disconnect()
     if (this.syncTimer !== undefined) clearTimeout(this.syncTimer)
     if (this.scanTimer !== undefined) clearTimeout(this.scanTimer)
@@ -262,6 +344,7 @@ export class RemoteLiteRuntime {
     const origin = typeof location === 'undefined' ? 'local' : location.origin
     const hostKey = hostKeyOf(status, origin)
     const changedHost = hostKey !== this.state.hostKey
+    if (changedHost) this.releaseChat()
     this.patch({
       status,
       online: isOnlineStatus(status),
@@ -272,6 +355,12 @@ export class RemoteLiteRuntime {
         detail: undefined,
         detailLoading: false,
         pendingModel: undefined,
+        chatOpen: false,
+        chat: undefined,
+        hostPickerOpen: false,
+        hosts: [],
+        hostsError: undefined,
+        connectingHost: undefined,
       } : {}),
     })
     if (changedHost) {
@@ -326,9 +415,32 @@ export class RemoteLiteRuntime {
     if (layout?.selectPanel !== undefined) layout.selectPanel(null)
   }
 
+  /**
+   * A Host switch reloads the whole DSH Web page just like the original Remote
+   * popup. The flag makes the page return to Lite instead of dropping the user
+   * back into the conversation view.
+   */
+  private scheduleReopen(): void {
+    let flagged = false
+    try { flagged = sessionStorage.getItem(LITE_REOPEN_KEY) === '1' } catch { /* storage may be blocked */ }
+    if (!flagged) return
+    let tries = 0
+    const tick = (): void => {
+      if (this.disposed) return
+      if (this.open()) {
+        try { sessionStorage.removeItem(LITE_REOPEN_KEY) } catch { /* storage may be blocked */ }
+        return
+      }
+      tries += 1
+      if (tries < 60) setTimeout(tick, 50)
+    }
+    setTimeout(tick, 40)
+  }
+
   // ---- page actions -------------------------------------------------------
 
   setTab(tab: LiteTab): void {
+    if (this.state.chatOpen) this.closeChat()
     this.patch({ tab })
     if (tab === 'models' && this.cache.read(this.state.hostKey).models === undefined) {
       void this.loadModels(false)
@@ -344,25 +456,36 @@ export class RemoteLiteRuntime {
   }
 
   selectWorkspace(workspaceId: string | undefined): void {
+    if (this.state.chatOpen) this.closeChat()
     this.patch({ selectedWorkspaceId: workspaceId, tab: 'sessions' })
     this.enqueueDetails(false)
   }
 
   selectSession(sessionId: string | undefined): void {
+    if (sessionId === undefined) this.closeChat()
+    if (sessionId !== undefined && this.state.chatOpen
+      && this.state.selectedSessionId === sessionId
+      && this.state.chat?.sessionId === sessionId) {
+      this.patch({ detail: this.cache.peekDetail(this.state.hostKey, sessionId), detailLoading: false })
+      return
+    }
     const detail = sessionId === undefined ? undefined : this.cache.peekDetail(this.state.hostKey, sessionId)
     this.patch({
       selectedSessionId: sessionId,
       detail,
       detailLoading: sessionId !== undefined && detail === undefined,
       pendingModel: undefined,
+      ...(sessionId === undefined ? {} : { chatOpen: true }),
     })
     if (sessionId === undefined) return
+    void this.openChat(sessionId)
     void this.loadDetail(sessionId)
     this.enqueueFilesForSession(sessionId, 1)
   }
 
   async openSession(sessionId: string): Promise<void> {
-    this.patch({ selectedSessionId: sessionId })
+    this.releaseChat()
+    this.patch({ selectedSessionId: sessionId, chatOpen: false, chat: undefined })
     try {
       await openListedSession(
         sessionId,
@@ -376,6 +499,7 @@ export class RemoteLiteRuntime {
   }
 
   async openWorkspace(workspaceId: string): Promise<void> {
+    if (this.state.chatOpen) this.closeChat()
     this.patch({ selectedWorkspaceId: workspaceId })
     try {
       const ui = this.deps.uiWorkspace()
@@ -385,6 +509,276 @@ export class RemoteLiteRuntime {
       else throw new Error('Workspace navigation unavailable')
     } catch {
       this.toast(this.text('openFailed'), 'error')
+    }
+  }
+
+  // ---- basic chat ---------------------------------------------------------
+
+  private emptyChat(sessionId: string): LiteChatState {
+    return {
+      sessionId,
+      loading: true,
+      messages: [],
+      pending: [],
+      running: false,
+      blank: false,
+      hasMore: false,
+      openState: 'loading',
+      sending: false,
+      stopping: false,
+    }
+  }
+
+  /** Create a blank Session in the selected workspace and open its chat. */
+  async createSession(): Promise<void> {
+    const create = this.deps.sessions.create
+    if (create === undefined) {
+      this.toast(this.text('chatUnavailable'), 'error')
+      return
+    }
+    const workspaceId = this.state.selectedWorkspaceId
+      ?? this.cache.read(this.state.hostKey).workspaces[0]?.workspaceId
+    if (workspaceId === undefined) {
+      this.toast(this.text('noWorkspaces'), 'error')
+      return
+    }
+    try {
+      const sessionId = await create.call(this.deps.sessions, { workspaceId })
+      await this.deps.sessions.refresh?.()
+      this.selectWorkspace(workspaceId)
+      this.selectSession(sessionId)
+    } catch (error) {
+      this.toast(`${this.text('newSessionFailed')} ${errorMessage(error)}`.trim(), 'error')
+    }
+  }
+
+  /** Open the selected Session in Lite's local chat view and load its history. */
+  async openChat(sessionId: string): Promise<void> {
+    this.releaseChat()
+    const generation = this.chatGeneration
+    this.patch({ chatOpen: true, chat: this.emptyChat(sessionId) })
+    try {
+      if (this.deps.sessions.retain === undefined) throw new Error(this.text('chatUnavailable'))
+      const reference = this.deps.sessions.retain(sessionId, {
+        source: 'remoteLiteChat',
+        connection: true,
+        facets: { conversation: true },
+      }) as RetainedSessionLike
+      this.chatRef = reference
+      await reference.ready
+      if (this.disposed || generation !== this.chatGeneration) {
+        reference.release()
+        return
+      }
+      const binding = this.deps.uiConversation()?.binding?.(reference.binding)
+      const target = binding?.target?.('chat')
+      if (target === undefined) throw new Error(this.text('chatUnavailable'))
+      this.chatTarget = target
+      this.chatUnsubscribe = target.subscribe(() => this.syncChat())
+      this.chatSessionUnsubscribe = reference.binding.session.subscribe(() => this.syncChat())
+      this.syncChat()
+    } catch (error) {
+      if (generation !== this.chatGeneration || this.disposed) return
+      const current = this.state.chat
+      if (current !== undefined && current.sessionId === sessionId) {
+        this.patch({
+          chat: { ...current, loading: false, error: errorMessage(error), openState: 'error' },
+        })
+      }
+    }
+  }
+
+  private syncChat(): void {
+    const reference = this.chatRef
+    const current = this.state.chat
+    if (reference === undefined || current === undefined || this.disposed) return
+    const session = reference.binding.session.getSnapshot()
+    const snapshot = this.chatTarget?.getSnapshot()
+    const messages = extractChatMessages(snapshot)
+    const pending = current.pending.filter(item => !messages.some(message =>
+      message.role === 'user'
+      && message.text.trim() === item.text.trim()
+      && (message.time === undefined || message.time >= item.time - 5_000)))
+    const openError = session.openError?.message
+    this.patch({
+      chat: {
+        ...current,
+        loading: false,
+        error: openError,
+        messages,
+        pending,
+        running: session.running === true,
+        blank: session.blank === true,
+        hasMore: session.hasMore === true,
+        openState: typeof session.openState === 'string' ? session.openState : current.openState,
+      },
+    })
+  }
+
+  /** Send plain text to the open Session. The bubble paints before the Host answers. */
+  async sendChat(text: string): Promise<void> {
+    const value = text.trim()
+    const reference = this.chatRef
+    const current = this.state.chat
+    if (value === '' || reference === undefined || current === undefined) return
+    if (this.deps.isHostcTunnel === true) {
+      // A hostc page is the Host's own Web UI; the original Remote channel is not
+      // the carrier there, but the local Session prompt still goes through the
+      // official gateway. Keep it enabled unless the binding is absent.
+    }
+    const pending: LitePendingUser = {
+      id: ++this.chatPendingSequence,
+      text: value,
+      time: Date.now(),
+    }
+    this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: true } })
+    try {
+      const prompt = reference.binding.session.prompt
+      if (prompt === undefined) throw new Error(this.text('chatUnavailable'))
+      const result = await prompt.call(reference.binding.session, [{ type: 'text', text: value }], 'queue')
+      const failure = resultErrorMessage(result)
+      if (failure !== undefined) throw new Error(failure)
+      const latest = this.state.chat
+      if (latest !== undefined) this.patch({ chat: { ...latest, sending: false } })
+      this.syncChat()
+    } catch (error) {
+      const latest = this.state.chat
+      if (latest !== undefined) {
+        this.patch({
+          chat: {
+            ...latest,
+            pending: latest.pending.filter(item => item.id !== pending.id),
+            sending: false,
+          },
+        })
+      }
+      this.toast(`${this.text('chatSendFailed')} ${errorMessage(error)}`.trim(), 'error')
+      throw error
+    }
+  }
+
+  async stopChat(): Promise<void> {
+    const reference = this.chatRef
+    const current = this.state.chat
+    if (reference === undefined || current === undefined || current.stopping) return
+    this.patch({ chat: { ...current, stopping: true } })
+    try {
+      const cancel = reference.binding.session.cancel
+      if (cancel === undefined) throw new Error(this.text('chatUnavailable'))
+      const result = await cancel.call(reference.binding.session)
+      const failure = resultErrorMessage(result)
+      if (failure !== undefined) throw new Error(failure)
+      this.toast(this.text('chatStopped'), 'success')
+    } catch (error) {
+      this.toast(`${this.text('chatStopFailed')} ${errorMessage(error)}`.trim(), 'error')
+    } finally {
+      const latest = this.state.chat
+      if (latest !== undefined) this.patch({ chat: { ...latest, stopping: false } })
+      this.syncChat()
+    }
+  }
+
+  async loadOlderChat(): Promise<void> {
+    const reference = this.chatRef
+    if (reference === undefined) return
+    try {
+      await reference.binding.session.loadOlder?.()
+      this.syncChat()
+    } catch (error) {
+      this.toast(`${this.text('chatHistoryFailed')} ${errorMessage(error)}`.trim(), 'error')
+    }
+  }
+
+  closeChat(): void {
+    this.releaseChat()
+    this.patch({ chatOpen: false, chat: undefined })
+  }
+
+  private releaseChat(): void {
+    this.chatGeneration += 1
+    this.chatUnsubscribe?.()
+    this.chatSessionUnsubscribe?.()
+    this.chatUnsubscribe = undefined
+    this.chatSessionUnsubscribe = undefined
+    this.chatTarget = undefined
+    const reference = this.chatRef
+    this.chatRef = undefined
+    try { reference?.release() } catch { /* already released */ }
+  }
+
+  // ---- Host picker --------------------------------------------------------
+
+  openHostPicker(): void {
+    this.patch({ hostPickerOpen: true })
+    void this.loadHosts(false)
+  }
+
+  closeHostPicker(): void {
+    this.patch({ hostPickerOpen: false })
+  }
+
+  async loadHosts(force: boolean): Promise<void> {
+    if (this.deps.isHostcTunnel === true) {
+      this.patch({
+        hosts: [],
+        hostsLoading: false,
+        hostsError: this.text('hostsTunnelHint'),
+      })
+      return
+    }
+    if (this.state.hostsLoading && !force) return
+    if (this.deps.control === undefined) {
+      this.patch({ hostsLoading: false, hostsError: this.text('hostsUnavailable') })
+      return
+    }
+    this.patch({ hostsLoading: true, hostsError: undefined })
+    try {
+      const devices = await this.deps.control<RemoteDeviceLike[]>('devices')
+      const hosts = Array.isArray(devices)
+        ? devices.filter((device): device is RemoteDeviceLike =>
+          typeof device === 'object' && device !== null
+          && typeof (device as RemoteDeviceLike).deviceId === 'string'
+          && typeof (device as RemoteDeviceLike).name === 'string')
+        : []
+      this.patch({ hosts, hostsLoading: false })
+    } catch (error) {
+      this.patch({
+        hostsLoading: false,
+        hostsError: `${this.text('hostsAuthHint')} ${errorMessage(error)}`.trim(),
+      })
+    }
+  }
+
+  openRemoteLogin(): void {
+    this.patch({ hostPickerOpen: false })
+    try { this.deps.openRemote?.() } catch { /* the original popup may be unavailable */ }
+  }
+
+  async connectHost(deviceId: string | undefined): Promise<void> {
+    if (this.state.connectingHost !== undefined) return
+    if (this.deps.isHostcTunnel === true) {
+      this.toast(this.text('hostsTunnelHint'), 'error')
+      return
+    }
+    if (this.deps.control === undefined) {
+      this.toast(this.text('hostsUnavailable'), 'error')
+      return
+    }
+    const connecting = deviceId ?? 'local'
+    this.patch({ connectingHost: connecting, hostsError: undefined })
+    try {
+      await this.deps.control('mode.set', deviceId === undefined
+        ? { mode: 'local' }
+        : { mode: 'remote', targetDeviceId: deviceId })
+      try { sessionStorage.setItem(LITE_REOPEN_KEY, '1') } catch { /* storage may be blocked */ }
+      this.patch({ hostPickerOpen: false })
+      if (typeof location !== 'undefined') location.reload()
+    } catch (error) {
+      this.patch({
+        connectingHost: undefined,
+        hostsError: `${this.text('hostsConnectFailed')} ${errorMessage(error)}`.trim(),
+      })
+      this.toast(`${this.text('hostsConnectFailed')} ${errorMessage(error)}`.trim(), 'error')
     }
   }
 
@@ -911,6 +1305,16 @@ const ZH: Record<LiteTextKey, string> = {
     archive: '归档', archived: '已归档', pinned: '置顶', copyPath: '复制路径', copied: '已复制。',
     searchModels: '搜索模型', providerFailures: '部分提供方读取失败', noMatch: '没有匹配结果。', retry: '重试',
     close: '关闭', closeLabel: '关闭轻量界面', openLite: '轻量界面', backToChat: '返回对话',
+    chatUnavailable: '对话服务暂不可用。', newSession: '新建会话', newSessionFailed: '新建会话失败。', chatLoading: '正在加载对话…', chatEmpty: '还没有消息，发送第一条消息开始对话。',
+    chatSendFailed: '发送失败。', chatStopped: '已请求停止本轮。', chatStopFailed: '停止失败。', chatHistoryFailed: '加载更早历史失败。',
+    chatPlaceholder: '输入消息，Enter 发送，Shift+Enter 换行…', chatSend: '发送', chatStop: '停止', chatBack: '返回会话列表',
+    chatOlder: '加载更早的消息', chatReasoning: '思考过程', chatThinking: '正在思考…', chatPending: '发送中',
+    chatFull: '完整界面', chatNoSession: '先选择一个会话。', chatOnlyText: '基础模式仅发送文本消息。',
+    switchHost: '切换主机', hostsTitle: '选择远程主机', hostsHint: '远程主机列表由原插件的设备发现提供。',
+    hostsLocal: '本机', hostsCurrent: '当前', hostsConnect: '连接', hostsConnecting: '连接中…', hostsLogin: '登录 / 配对远程账号',
+    hostsRefresh: '刷新主机', hostsEmpty: '没有发现可用的远程主机。', hostsAuthHint: '需要先在原 Remote 面板登录或完成设备配对。',
+    hostsUnavailable: '主机发现服务不可用。', hostsTunnelHint: '当前页面通过远程 Web 隧道打开，不能在此切换 Host。',
+    hostsConnectFailed: '连接主机失败。', hostsClose: '关闭', hostOnline: '在线', hostOffline: '离线',
   },
 } as Record<LiteTextKey, string>
 
@@ -948,6 +1352,16 @@ const EN: Record<string, string> = {
   archive: 'Archive', archived: 'Archived', pinned: 'Pinned', copyPath: 'Copy path', copied: 'Copied.',
   searchModels: 'Search models', providerFailures: 'Some providers failed', noMatch: 'No matches.', retry: 'Retry',
   close: 'Close', closeLabel: 'Close Remote Lite', openLite: 'Lite UI', backToChat: 'Back to conversation',
+  chatUnavailable: 'Chat is unavailable.', newSession: 'New session', newSessionFailed: 'Could not create a session.', chatLoading: 'Loading conversation…', chatEmpty: 'No messages yet. Send one to start.',
+  chatSendFailed: 'Could not send.', chatStopped: 'Stop requested.', chatStopFailed: 'Could not stop.', chatHistoryFailed: 'Could not load older history.',
+  chatPlaceholder: 'Send a message. Enter sends, Shift+Enter adds a line…', chatSend: 'Send', chatStop: 'Stop', chatBack: 'Back to sessions',
+  chatOlder: 'Load older messages', chatReasoning: 'Reasoning', chatThinking: 'Thinking…', chatPending: 'Sending',
+  chatFull: 'Full UI', chatNoSession: 'Select a session first.', chatOnlyText: 'Basic mode sends text only.',
+  switchHost: 'Switch Host', hostsTitle: 'Choose a Remote Host', hostsHint: 'The Host list comes from the original plugin’s device discovery.',
+  hostsLocal: 'This device', hostsCurrent: 'Current', hostsConnect: 'Connect', hostsConnecting: 'Connecting…', hostsLogin: 'Sign in / pair account',
+  hostsRefresh: 'Refresh Hosts', hostsEmpty: 'No Remote Hosts found.', hostsAuthHint: 'Sign in or complete device pairing in the original Remote panel first.',
+  hostsUnavailable: 'Host discovery is unavailable.', hostsTunnelHint: 'This page runs through the Remote Web tunnel and cannot switch Hosts.',
+  hostsConnectFailed: 'Could not connect to the Host.', hostsClose: 'Close', hostOnline: 'Online', hostOffline: 'Offline',
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

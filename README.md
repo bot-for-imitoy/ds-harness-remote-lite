@@ -2,11 +2,13 @@
 
 仓库：<https://github.com/bot-for-imitoy/ds-harness-remote-lite>
 
-在原版 [`ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) **0.6.12** 的浏览器客户端上增加了一套只展示 **工作区 / 会话 / 模型管理** 的轻量界面，并把远程数据做成“本机缓存优先 + 空闲预取 + 乐观交互”。
+在原版 [`ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) **0.6.12** 的浏览器客户端上增加一套 **工作区 / 会话 / 模型管理 + 基础对话** 的轻量界面，并把远程数据做成“本机缓存优先 + 空闲预取 + 乐观交互”。远程主机列表和连接流程复用原插件的设备发现与 `mode.set` 控制路由。
 
-![Remote Lite 移动端布局](docs/remote-lite-demo.jpg)
+![Remote Lite 基础对话](docs/remote-lite-chat-demo.jpg)
 
 > 截图使用示例数据。
+
+![选择远程主机](docs/remote-lite-host-demo.jpg)
 
 ## 1. 改动内容
 
@@ -14,14 +16,35 @@
 
 - 侧边栏面板列表新增 **轻量远程**，点击后进入全局页面（`main` panel）。
 - 原有的 **Remote** 弹窗右上角新增 **轻量界面** 按钮，可一键跳转。
-- 页面只有三个标签：
+- 三个标签：
   - **工作区**：工作区卡片、路径、会话数、搜索、复制路径、打开工作区、查看会话。
-  - **会话**：按工作区筛选、搜索、会话行、运行/空白状态、当前模型、相对时间、详情、打开完整对话。
+  - **会话**：工作区筛选、搜索、会话行、运行/空白状态、当前模型、相对时间、详情、新建会话。
   - **模型**：按提供方分组、模型搜索、当前会话模型勾选、推理强度选择；切换只影响当前会话。
-- 支持窄屏：移动端隐藏左栏、在会话区提供工作区下拉、详情面板改为底部抽屉；没有选中会话时底部抽屉自动隐藏。字号、按钮和命中区域按触屏调整。
+- 页面标题旁的 **主机胶囊** 是按钮，点击打开 **选择远程主机** 弹窗。
+- 支持窄屏：移动端隐藏左栏、在会话区提供工作区下拉、详情面板改为底部抽屉；对话视图自动占满中间区域。
 - 诊断入口：`window.__DSH_REMOTE_LITE__.open() / close() / runtime`。
 
-### 1.2 本机缓存
+### 1.2 基础对话
+
+点会话行即可在 Lite 页面内打开对话，不离开轻量界面：
+
+- 加载并渲染当前会话历史：用户消息、Assistant 文本、思考过程（默认折叠）、工具调用（可展开）、轮次失败和压缩提示。
+- 支持 **新建会话**（在当前选中工作区创建空白会话并进入对话）。
+- 支持发送文本：Enter 发送、Shift+Enter 换行；发送前立即显示本地用户气泡，Host 接单后由真实历史替换。
+- 运行中的会话显示 **停止**；支持 **加载更早的消息**；会话历史分页通过官方 Session retain/history API。
+- 对话头部可切换当前会话模型、返回会话列表，或点 **完整界面** 回到原版 UI 处理附件、审批、终端和文件等高级能力。
+- 自动贴底滚动：用户停留在底部时跟随新内容；手动上滚后不抢滚动位置。
+- 仅文本：基础模式不发送附件、图片、slash command 或审批，这些仍回原版 UI。
+
+### 1.3 选择远程主机
+
+- 复用原插件已有的 `devices` 控制路由获取远程 Host 列表，复用 `mode.set { mode: 'remote', targetDeviceId }` 切换连接。
+- 弹窗同时列出 **本机** 与远程 Host，显示在线状态；当前目标有标记。
+- 切换后按原插件行为重载页面，并用 `sessionStorage` 标记让 Lite 面板自动重新打开；切回本机同理。
+- 需要在原 **Remote** 面板完成登录或设备配对时，弹窗内提供 **登录 / 配对远程账号** 按钮直接打开原面板。
+- 远程 Web 隧道（hostc）页面不能切换 Host，会显示原因；远程主机发现不可用时显示官方错误。
+
+### 1.4 本机缓存
 
 缓存分为三层，互不阻塞：
 
@@ -33,9 +56,9 @@
 
 - 缓存按 Host 隔离：客户端模式使用 `remote:<targetDeviceId>`，本机/隧道页面使用 `local:<origin>`。
 - 页面每次收到官方 `workspaces.list` / `sessions.list` / 模型目录的新快照都会镜像到缓存；刷新时先画缓存，再合并实时快照。
-- 缓存只保存元数据，不保存 Prompt、终端输出或工具内容；文件上限 **单文件 32 MiB**、总量 **192 MiB**、最多 **240 个**，超限时按最旧优先淘汰。
+- 缓存只保存元数据，不保存对话正文、Prompt、终端输出或工具内容；文件上限 **单文件 32 MiB**、总量 **192 MiB**、最多 **240 个**，超限时按最旧优先淘汰。
 
-### 1.3 空闲预取与优先级
+### 1.5 空闲预取与优先级
 
 新增一个单并发、可抢占的后台泵：
 
@@ -56,16 +79,17 @@
 - 底部状态条显示“正在缓存 / 队列 N / 上次同步”，可**暂停/继续**、**立即缓存**、**清除缓存**。
 - 用户点击“暂停”会同时中止当前低优先级任务；继续后从队列头继续。
 
-### 1.4 即时反馈
+### 1.6 即时反馈
 
 - 标签切换、工作区筛选、搜索、会话选中全部只改本地状态，不发请求、不 await。
 - 会话/工作区列表先渲染缓存，实时快照到达后原地替换；只有完全无缓存时才显示加载态。
 - 模型切换先写入 `pendingModel` 并立刻打勾、禁用行；Host 拒绝时回滚并弹出 toast。
+- 发送消息立即出现用户气泡和“发送中”，不等待 Host 回显；失败时恢复输入并提示。
 - 打开会话、打开工作区立即更新选中态并调用官方导航；失败才提示。
 - 所有按钮有 `:active`、悬停、焦点可见样式；忙碌行显示即时 spinner，而不是等网络返回后才变化。
 - 全局 toast 挂在 `shell.overlay`，即使轻量页面未打开也能显示菜单操作结果。
 
-### 1.5 交付产物右键菜单
+### 1.7 交付产物右键菜单
 
 `workspace-download` 的菜单贡献改为**本地访问**：
 
@@ -76,7 +100,7 @@
 
 该菜单同时安装在普通页面和 HostC 隧道页面；本地缓存读写走官方 `ctx.remote.workspaceFiles`，不新增宿主路由。
 
-### 1.6 不改 Host 侧
+### 1.8 不改 Host 侧
 
 只替换浏览器 bundle `dist/client.js`，**没有修改** `dist/index.js`，因此：
 
@@ -96,11 +120,18 @@
 
 已完成的验证：
 
-- `npm test`：调度器优先级、抢占/重新入队、缓存镜像/恢复、Host 隔离测试通过。
-- `npm run build`：从本仓库 `source/` 重新构建成功（约 975 KiB）。
-- 在运行中的 `http://127.0.0.1:3080` 刷新页面后：
-  - 侧边栏出现 **轻量远程**，页面可打开；
-  - 本地缓存命中工作区、会话详情和模型目录；
+- `npm test`：调度器优先级、抢占/重新入队、缓存镜像/恢复、Host 隔离、对话节点投影测试通过。
+- `npm run build`：从本仓库 `source/` 重新构建成功（约 1.0 MiB）。
+- 本机对话：
+  - 通过 Lite 新建了一个临时会话，发送“请只回复 OK”，收到并渲染 Assistant 回复 `OK`，随后归档该临时会话；
+  - 会话历史、用户气泡、Assistant 文本、发送/停止、输入框和模型选择均可用。
+- 远程主机：
+  - **选择远程主机** 弹窗通过原插件 `devices` 发现了在线远程 Host；
+  - 点击连接后切换为 `remote` 模式，页面重载并自动回到 Lite；
+  - 远程 Host 的工作区和会话列表正常加载；
+  - 打开远程会话后加载了完整历史消息和工具行；
+  - 随后切回本机，页面重载并自动回到 Lite。
+- 缓存与交互：
   - 刷新后 `runtime.cachedIndex()` 在 **0～1 ms** 内返回完整缓存；
   - 空闲泵可完成数百个会话详情缓存，底部状态实时更新；
   - 模型切换先立刻出现 pending，再成功/回滚并 toast；
@@ -113,7 +144,7 @@
 git clone https://github.com/bot-for-imitoy/ds-harness-remote-lite.git
 cd ds-harness-remote-lite
 npm install
-npm test          # 调度器 / 缓存单测
+npm test          # 调度器 / 缓存 / 对话投影单测
 npm run build     # 输出 dist/client.js
 npm run install:client
 ```
@@ -146,29 +177,37 @@ git apply /path/to/patch/ds-harness-remote-lite.patch
 ```text
 README.md
 dist/client.js                         # 可直接安装的构建产物
-docs/remote-lite-demo.jpg              # 脱敏示意截图
+docs/remote-lite-chat-demo.jpg         # 基础对话脱敏示意
+docs/remote-lite-host-demo.jpg         # 主机选择脱敏示意
+docs/remote-lite-demo.jpg              # 会话列表脱敏示意
 source/packages/plugin/src/            # 修改后的完整客户端源码
   client.ts                            # 注册 Lite 页面、toast、右键菜单
   client-locale.ts                     # “轻量界面”入口文案
   client/shell.ts                      # 弹窗按钮样式
   client/workspaces.ts                 # Remote 弹窗里的轻量界面入口
   client/workspace-download.ts         # 本地缓存右键菜单
-  client/lite/                         # 缓存、空闲泵、文件缓存、页面
+  client/lite/runtime.ts               # 缓存、预取、对话、主机切换、模型状态
+  client/lite/chat.ts                  # 对话快照投影
+  client/lite/app.ts                   # 页面、基础对话、主机选择与样式
+  client/lite/cache.ts                 # localStorage / IndexedDB 缓存
+  client/lite/scheduler.ts             # 空闲优先级泵
+  client/lite/file-cache.ts            # 文件缓存
 patch/ds-harness-remote-lite.patch     # upstream diff
 scripts/build-client.mjs               # 重建浏览器 bundle
 scripts/test-lite.mjs                  # 运行单测
 scripts/install-client.sh              # 安装到 profile（带备份）
-tests/lite.test.ts                     # 调度器/缓存测试
+tests/lite.test.ts                     # 调度器/缓存/对话投影测试
 ```
 
 ## 6. 已知限制
 
-- 轻量页面只做“展示 + 打开 + 模型切换”，不复制官方完整对话的发送、审批、终端、文件树等能力；需要这些操作时点“打开完整对话/打开工作区”回到原版 UI。
-- 首次打开一个从未缓存过的大文件仍然需要下载字节；菜单和点击反馈不等待下载，已缓存文件完全本地。超过 32 MiB 的文件不会进入本地文件缓存，只会走原有远端下载。
-- 缓存元数据以 `localStorage` 约 5 MiB 配额为上限；会话超过 700 条时同步索引只保留最近 700 条，详情仍按需从 IndexedDB 读取。
-- 无第二台真机/高延迟链路可用，本次验证覆盖本机与同源 HostC 路径；缓存优先、空闲调度和交互代码不依赖具体链路类型，但真实高延迟下的体感仍需在远程设备上复验。
+- 基础对话是**纯文本**的轻量实现：不渲染完整 Markdown、附件/图片发送、审批卡片、slash commands、终端和右侧文件树；这些操作请点“完整界面”回原版。
+- 对话历史不写入本机元数据缓存，打开会话仍需从 Host 拉取一次历史；缓存覆盖的是列表、详情 projection、模型目录和文件。
+- 首次打开一个从未缓存过的大文件仍需下载字节；菜单和点击反馈不等待下载；超过 32 MiB 的文件不进入本地文件缓存。
+- 远程主机切换沿用原插件行为会整页重载；Lite 会自动重新打开，但当前输入框草稿和滚动位置不会跨重载保留。
+- 无第二台真机/高延迟链路可用于独立测量，本次验证覆盖本机与已配对在线 Host；真实高延迟体感建议在远程设备上再复验。
 - 模型目录与模型切换沿用官方服务；提供方/模型被移除时显示保留的 ID，不伪造名称。
 
 ## 7. 与原版的关系
 
-本项目是 `ds-harness-remote` 0.6.12 的本地修改版，遵循原项目 MIT License；未改变其协议、加密、身份或权限策略，只增加浏览器端缓存与轻量页面。
+本项目是 `ds-harness-remote` 0.6.12 的本地修改版，遵循原项目 MIT License；未改变其协议、加密、身份或权限策略，只增加浏览器端缓存、基础对话与轻量页面。

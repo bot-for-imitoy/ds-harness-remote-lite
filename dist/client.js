@@ -4290,9 +4290,9 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     };
     inspect(pageDocument.body);
     let observer = new MutationObserver((records) => {
-      for (let record2 of records) {
-        record2.type === "attributes" && inspect(record2.target);
-        for (let node of Array.from(record2.addedNodes))
+      for (let record3 of records) {
+        record3.type === "attributes" && inspect(record3.target);
+        for (let node of Array.from(record3.addedNodes))
           node instanceof Element && inspect(node);
       }
     });
@@ -8165,7 +8165,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         host?.isConnected || sync();
         return;
       }
-      records.some((record2) => Array.from(record2.addedNodes).some((node) => node.nodeType === 1)) && sync();
+      records.some((record3) => Array.from(record3.addedNodes).some((node) => node.nodeType === 1)) && sync();
     });
     return pageDocument.body && observer.observe(pageDocument.body, { childList: !0, subtree: !0 }), sync(), () => {
       disposed = !0, timer !== void 0 && page.clearTimeout(timer), observer.disconnect(), resize?.disconnect(), host?.remove();
@@ -10807,14 +10807,136 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     }
   }
 
-  // source/packages/plugin/src/message-file-attachment.ts
+  // source/packages/plugin/src/client/lite/chat.ts
   init_page_globals();
-  var PREFIX = ".dsh-remote-message-file/", attachmentIdPattern = /^sha256:[a-f0-9]{64}$/;
   function record(value) {
     return typeof value == "object" && value !== null ? value : void 0;
   }
+  function textOf(value) {
+    return typeof value == "string" ? value : "";
+  }
+  function contentText(content) {
+    if (!Array.isArray(content)) return "";
+    let parts = [];
+    for (let block of content) {
+      let item = record(block);
+      if (item === void 0) continue;
+      let type = textOf(item.type);
+      if (type === "text") {
+        let text = textOf(item.text);
+        text !== "" && parts.push(text);
+        continue;
+      }
+      if (type === "image") {
+        parts.push("[\u56FE\u7247]");
+        continue;
+      }
+      if (type === "file") {
+        let attachment = record(item.attachment), name = textOf(attachment?.name) || textOf(item.name);
+        parts.push(name === "" ? "[\u6587\u4EF6]" : `[\u6587\u4EF6: ${name}]`);
+        continue;
+      }
+      type !== "" && parts.push(`[${type}]`);
+    }
+    return parts.join(`
+`).trim();
+  }
+  function toolMessage(node, data) {
+    let root = record(data.root);
+    if (root === void 0) return;
+    let name = textOf(root.name) || textOf(root.toolName) || "\u5DE5\u5177", result = contentText(root.content), args = textOf(root.argsRaw), running = textOf(root.kind) !== "tool-result", title = running ? `\u5DE5\u5177 \xB7 ${name}\uFF08\u8FD0\u884C\u4E2D\uFF09` : `\u5DE5\u5177 \xB7 ${name}`, body = result !== "" ? result : args !== "" ? args : running ? "\u6B63\u5728\u6267\u884C\u2026" : "\u5DF2\u5B8C\u6210";
+    return {
+      key: textOf(node.key) || `tool:${name}`,
+      role: "tool",
+      text: `${title}
+${body}`,
+      ...typeof root.time == "number" ? { time: root.time } : {},
+      ...typeof root.isError == "boolean" && root.isError ? { status: "error" } : {}
+    };
+  }
+  function extractChatMessages(snapshot) {
+    let chat = record(snapshot);
+    if (chat === void 0 || !Array.isArray(chat.order) || chat.nodes?.get === void 0) return [];
+    let messages = [];
+    for (let rawKey of chat.order) {
+      if (typeof rawKey != "string") continue;
+      let rawNode = chat.nodes.get(rawKey);
+      if (rawNode === void 0) continue;
+      let node = record(rawNode);
+      if (node === void 0 || node.visibility === "hidden") continue;
+      let kind = textOf(node.kind), data = record(node.data);
+      if (data === void 0) continue;
+      let key = textOf(node.key) || rawKey, time = typeof data.time == "number" ? data.time : void 0;
+      switch (kind) {
+        case "user":
+        case "steering": {
+          let text = contentText(data.content);
+          if (text === "") continue;
+          messages.push({
+            key,
+            role: "user",
+            text,
+            ...time === void 0 ? {} : { time },
+            ...kind === "steering" ? { steering: !0 } : {}
+          });
+          break;
+        }
+        case "assistant-step": {
+          let blocks = Array.isArray(data.blocks) ? data.blocks : [], textParts = [], reasoningParts = [];
+          for (let block of blocks) {
+            let item = record(block);
+            item?.kind === "text" ? textParts.push(textOf(item.text)) : item?.kind === "reasoning" && reasoningParts.push(textOf(item.text));
+          }
+          let text = textParts.join(`
+`).trim(), reasoning = reasoningParts.join(`
+`).trim();
+          if (text === "" && reasoning === "") continue;
+          messages.push({
+            key,
+            role: "assistant",
+            text,
+            ...reasoning === "" ? {} : { reasoning },
+            ...time === void 0 ? {} : { time },
+            ...textOf(data.status) === "" ? {} : { status: textOf(data.status) },
+            ...data.interrupted === !0 ? { interrupted: !0 } : {}
+          });
+          break;
+        }
+        case "tool-call": {
+          let message = toolMessage(node, data);
+          message !== void 0 && messages.push(message);
+          break;
+        }
+        case "turn-error": {
+          let text = textOf(data.message) || "\u672C\u8F6E\u6267\u884C\u5931\u8D25";
+          messages.push({ key, role: "error", text, ...time === void 0 ? {} : { time } });
+          break;
+        }
+        case "compaction": {
+          messages.push({ key, role: "system", text: "\u4E0A\u4E0B\u6587\u5DF2\u538B\u7F29", ...time === void 0 ? {} : { time } });
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    return messages;
+  }
+  function resultErrorMessage(result) {
+    let value = record(result);
+    if (value === void 0 || value.ok !== !1) return;
+    let error = record(value.error);
+    return textOf(error?.message) || textOf(value.message) || "\u8BF7\u6C42\u5931\u8D25";
+  }
+
+  // source/packages/plugin/src/message-file-attachment.ts
+  init_page_globals();
+  var PREFIX = ".dsh-remote-message-file/", attachmentIdPattern = /^sha256:[a-f0-9]{64}$/;
+  function record2(value) {
+    return typeof value == "object" && value !== null ? value : void 0;
+  }
   function messageFileAttachment(block) {
-    let value = record(block), ref = value?.type === "file" ? record(value.attachment) : void 0;
+    let value = record2(block), ref = value?.type === "file" ? record2(value.attachment) : void 0;
     if (!(typeof ref?.attachmentId != "string" || !attachmentIdPattern.test(ref.attachmentId) || typeof ref.name != "string" || ref.name.length === 0 || ref.name.length > 255 || ref.name === "." || ref.name === ".." || /[\\/\x00-\x1f]/u.test(ref.name) || typeof ref.bytes != "number" || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0))
       return { attachmentId: ref.attachmentId, name: ref.name, bytes: ref.bytes };
   }
@@ -10823,7 +10945,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
   }
 
   // source/packages/plugin/src/client/lite/runtime.ts
-  var LITE_PANEL_ID = "ds-remote-lite", MAX_PREFETCH_SESSIONS = 600, MAX_RECENT_PRIORITY = 40, RemoteLiteRuntime = class {
+  var LITE_PANEL_ID = "ds-remote-lite", MAX_PREFETCH_SESSIONS = 600, MAX_RECENT_PRIORITY = 40, LITE_REOPEN_KEY = "dsh-remote-lite:reopen", RemoteLiteRuntime = class {
     constructor(deps) {
       this.deps = deps;
       let origin = typeof location > "u" ? "local" : location.origin, hostKey = hostKeyOf(deps.statusFeed.getSnapshot(), origin);
@@ -10840,7 +10962,14 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         detail: void 0,
         detailLoading: !1,
         pendingModel: void 0,
-        modelLoading: !1
+        modelLoading: !1,
+        chatOpen: !1,
+        chat: void 0,
+        hostPickerOpen: !1,
+        hosts: [],
+        hostsLoading: !1,
+        hostsError: void 0,
+        connectingHost: void 0
       };
     }
     cache = new LiteCache();
@@ -10853,6 +10982,12 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     toastItems = [];
     toastSequence = 0;
     modelGeneration = 0;
+    chatGeneration = 0;
+    chatRef;
+    chatTarget;
+    chatUnsubscribe;
+    chatSessionUnsubscribe;
+    chatPendingSequence = 0;
     state;
     sessionsByHost = /* @__PURE__ */ new Map();
     workspacesByHost = /* @__PURE__ */ new Map();
@@ -10911,7 +11046,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         this.files.revision.subscribe(() => this.notify())
       ), typeof pageDocument < "u" && (pageDocument.addEventListener("visibilitychange", this.onVisibility), page.addEventListener("pagehide", this.onPageHide), this.installFileObserver());
       let initial = this.deps.statusFeed.getSnapshot();
-      this.onStatus(initial ?? this.fallbackStatus()), this.cache.flushAll();
+      this.onStatus(initial ?? this.fallbackStatus()), this.cache.flushAll(), this.scheduleReopen();
     }
     dispose() {
       if (!this.disposed) {
@@ -10921,7 +11056,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
             dispose();
           } catch {
           }
-        this.disposers.length = 0, this.observer?.disconnect(), this.syncTimer !== void 0 && clearTimeout(this.syncTimer), this.scanTimer !== void 0 && clearTimeout(this.scanTimer), typeof pageDocument < "u" && (pageDocument.removeEventListener("visibilitychange", this.onVisibility), page.removeEventListener("pagehide", this.onPageHide)), this.cache.flushAll(), this.scheduler.dispose();
+        this.disposers.length = 0, this.releaseChat(), this.observer?.disconnect(), this.syncTimer !== void 0 && clearTimeout(this.syncTimer), this.scanTimer !== void 0 && clearTimeout(this.scanTimer), typeof pageDocument < "u" && (pageDocument.removeEventListener("visibilitychange", this.onVisibility), page.removeEventListener("pagehide", this.onPageHide)), this.cache.flushAll(), this.scheduler.dispose();
       }
     }
     fallbackStatus() {
@@ -10932,7 +11067,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     };
     onStatus(status) {
       let origin = typeof location > "u" ? "local" : location.origin, hostKey = hostKeyOf(status, origin), changedHost = hostKey !== this.state.hostKey;
-      this.patch({
+      changedHost && this.releaseChat(), this.patch({
         status,
         online: isOnlineStatus(status),
         ...changedHost ? {
@@ -10941,7 +11076,13 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
           selectedSessionId: void 0,
           detail: void 0,
           detailLoading: !1,
-          pendingModel: void 0
+          pendingModel: void 0,
+          chatOpen: !1,
+          chat: void 0,
+          hostPickerOpen: !1,
+          hosts: [],
+          hostsError: void 0,
+          connectingHost: void 0
         } : {}
       }), changedHost && (this.scheduler.clear(), this.lastSyncSignature = "", this.lastSessionsSnapshot = void 0, this.lastSessionsRows = void 0, this.lastWorkspacesSnapshot = void 0, this.lastWorkspacesRows = void 0), this.hostActivations.has(hostKey) ? this.scheduleSync() : this.activate(hostKey).catch(() => {
       });
@@ -10974,9 +11115,35 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       let layout = this.deps.layout();
       layout?.selectPanel !== void 0 && layout.selectPanel(null);
     }
+    /**
+     * A Host switch reloads the whole DSH Web page just like the original Remote
+     * popup. The flag makes the page return to Lite instead of dropping the user
+     * back into the conversation view.
+     */
+    scheduleReopen() {
+      let flagged = !1;
+      try {
+        flagged = sessionStorage.getItem(LITE_REOPEN_KEY) === "1";
+      } catch {
+      }
+      if (!flagged) return;
+      let tries = 0, tick = () => {
+        if (!this.disposed) {
+          if (this.open()) {
+            try {
+              sessionStorage.removeItem(LITE_REOPEN_KEY);
+            } catch {
+            }
+            return;
+          }
+          tries += 1, tries < 60 && setTimeout(tick, 50);
+        }
+      };
+      setTimeout(tick, 40);
+    }
     // ---- page actions -------------------------------------------------------
     setTab(tab) {
-      this.patch({ tab }), tab === "models" && this.cache.read(this.state.hostKey).models === void 0 && this.loadModels(!1);
+      this.state.chatOpen && this.closeChat(), this.patch({ tab }), tab === "models" && this.cache.read(this.state.hostKey).models === void 0 && this.loadModels(!1);
     }
     setQuery(query) {
       this.patch({ query });
@@ -10985,19 +11152,24 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       this.patch({ modelQuery: query });
     }
     selectWorkspace(workspaceId) {
-      this.patch({ selectedWorkspaceId: workspaceId, tab: "sessions" }), this.enqueueDetails(!1);
+      this.state.chatOpen && this.closeChat(), this.patch({ selectedWorkspaceId: workspaceId, tab: "sessions" }), this.enqueueDetails(!1);
     }
     selectSession(sessionId) {
+      if (sessionId === void 0 && this.closeChat(), sessionId !== void 0 && this.state.chatOpen && this.state.selectedSessionId === sessionId && this.state.chat?.sessionId === sessionId) {
+        this.patch({ detail: this.cache.peekDetail(this.state.hostKey, sessionId), detailLoading: !1 });
+        return;
+      }
       let detail = sessionId === void 0 ? void 0 : this.cache.peekDetail(this.state.hostKey, sessionId);
       this.patch({
         selectedSessionId: sessionId,
         detail,
         detailLoading: sessionId !== void 0 && detail === void 0,
-        pendingModel: void 0
-      }), sessionId !== void 0 && (this.loadDetail(sessionId), this.enqueueFilesForSession(sessionId, 1));
+        pendingModel: void 0,
+        ...sessionId === void 0 ? {} : { chatOpen: !0 }
+      }), sessionId !== void 0 && (this.openChat(sessionId), this.loadDetail(sessionId), this.enqueueFilesForSession(sessionId, 1));
     }
     async openSession(sessionId) {
-      this.patch({ selectedSessionId: sessionId });
+      this.releaseChat(), this.patch({ selectedSessionId: sessionId, chatOpen: !1, chat: void 0 });
       try {
         await openListedSession(
           sessionId,
@@ -11010,7 +11182,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       }
     }
     async openWorkspace(workspaceId) {
-      this.patch({ selectedWorkspaceId: workspaceId });
+      this.state.chatOpen && this.closeChat(), this.patch({ selectedWorkspaceId: workspaceId });
       try {
         let ui = this.deps.uiWorkspace();
         if (ui?.openWorkspace !== void 0) await ui.openWorkspace(workspaceId);
@@ -11019,6 +11191,219 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         else throw new Error2("Workspace navigation unavailable");
       } catch {
         this.toast(this.text("openFailed"), "error");
+      }
+    }
+    // ---- basic chat ---------------------------------------------------------
+    emptyChat(sessionId) {
+      return {
+        sessionId,
+        loading: !0,
+        messages: [],
+        pending: [],
+        running: !1,
+        blank: !1,
+        hasMore: !1,
+        openState: "loading",
+        sending: !1,
+        stopping: !1
+      };
+    }
+    /** Create a blank Session in the selected workspace and open its chat. */
+    async createSession() {
+      let create = this.deps.sessions.create;
+      if (create === void 0) {
+        this.toast(this.text("chatUnavailable"), "error");
+        return;
+      }
+      let workspaceId = this.state.selectedWorkspaceId ?? this.cache.read(this.state.hostKey).workspaces[0]?.workspaceId;
+      if (workspaceId === void 0) {
+        this.toast(this.text("noWorkspaces"), "error");
+        return;
+      }
+      try {
+        let sessionId = await create.call(this.deps.sessions, { workspaceId });
+        await this.deps.sessions.refresh?.(), this.selectWorkspace(workspaceId), this.selectSession(sessionId);
+      } catch (error) {
+        this.toast(`${this.text("newSessionFailed")} ${errorMessage(error)}`.trim(), "error");
+      }
+    }
+    /** Open the selected Session in Lite's local chat view and load its history. */
+    async openChat(sessionId) {
+      this.releaseChat();
+      let generation = this.chatGeneration;
+      this.patch({ chatOpen: !0, chat: this.emptyChat(sessionId) });
+      try {
+        if (this.deps.sessions.retain === void 0) throw new Error2(this.text("chatUnavailable"));
+        let reference = this.deps.sessions.retain(sessionId, {
+          source: "remoteLiteChat",
+          connection: !0,
+          facets: { conversation: !0 }
+        });
+        if (this.chatRef = reference, await reference.ready, this.disposed || generation !== this.chatGeneration) {
+          reference.release();
+          return;
+        }
+        let target = this.deps.uiConversation()?.binding?.(reference.binding)?.target?.("chat");
+        if (target === void 0) throw new Error2(this.text("chatUnavailable"));
+        this.chatTarget = target, this.chatUnsubscribe = target.subscribe(() => this.syncChat()), this.chatSessionUnsubscribe = reference.binding.session.subscribe(() => this.syncChat()), this.syncChat();
+      } catch (error) {
+        if (generation !== this.chatGeneration || this.disposed) return;
+        let current = this.state.chat;
+        current !== void 0 && current.sessionId === sessionId && this.patch({
+          chat: { ...current, loading: !1, error: errorMessage(error), openState: "error" }
+        });
+      }
+    }
+    syncChat() {
+      let reference = this.chatRef, current = this.state.chat;
+      if (reference === void 0 || current === void 0 || this.disposed) return;
+      let session = reference.binding.session.getSnapshot(), snapshot = this.chatTarget?.getSnapshot(), messages = extractChatMessages(snapshot), pending = current.pending.filter((item) => !messages.some((message) => message.role === "user" && message.text.trim() === item.text.trim() && (message.time === void 0 || message.time >= item.time - 5e3))), openError = session.openError?.message;
+      this.patch({
+        chat: {
+          ...current,
+          loading: !1,
+          error: openError,
+          messages,
+          pending,
+          running: session.running === !0,
+          blank: session.blank === !0,
+          hasMore: session.hasMore === !0,
+          openState: typeof session.openState == "string" ? session.openState : current.openState
+        }
+      });
+    }
+    /** Send plain text to the open Session. The bubble paints before the Host answers. */
+    async sendChat(text) {
+      let value = text.trim(), reference = this.chatRef, current = this.state.chat;
+      if (value === "" || reference === void 0 || current === void 0) return;
+      this.deps.isHostcTunnel;
+      let pending = {
+        id: ++this.chatPendingSequence,
+        text: value,
+        time: Date.now()
+      };
+      this.patch({ chat: { ...current, pending: [...current.pending, pending], sending: !0 } });
+      try {
+        let prompt = reference.binding.session.prompt;
+        if (prompt === void 0) throw new Error2(this.text("chatUnavailable"));
+        let result = await prompt.call(reference.binding.session, [{ type: "text", text: value }], "queue"), failure = resultErrorMessage(result);
+        if (failure !== void 0) throw new Error2(failure);
+        let latest = this.state.chat;
+        latest !== void 0 && this.patch({ chat: { ...latest, sending: !1 } }), this.syncChat();
+      } catch (error) {
+        let latest = this.state.chat;
+        throw latest !== void 0 && this.patch({
+          chat: {
+            ...latest,
+            pending: latest.pending.filter((item) => item.id !== pending.id),
+            sending: !1
+          }
+        }), this.toast(`${this.text("chatSendFailed")} ${errorMessage(error)}`.trim(), "error"), error;
+      }
+    }
+    async stopChat() {
+      let reference = this.chatRef, current = this.state.chat;
+      if (!(reference === void 0 || current === void 0 || current.stopping)) {
+        this.patch({ chat: { ...current, stopping: !0 } });
+        try {
+          let cancel = reference.binding.session.cancel;
+          if (cancel === void 0) throw new Error2(this.text("chatUnavailable"));
+          let result = await cancel.call(reference.binding.session), failure = resultErrorMessage(result);
+          if (failure !== void 0) throw new Error2(failure);
+          this.toast(this.text("chatStopped"), "success");
+        } catch (error) {
+          this.toast(`${this.text("chatStopFailed")} ${errorMessage(error)}`.trim(), "error");
+        } finally {
+          let latest = this.state.chat;
+          latest !== void 0 && this.patch({ chat: { ...latest, stopping: !1 } }), this.syncChat();
+        }
+      }
+    }
+    async loadOlderChat() {
+      let reference = this.chatRef;
+      if (reference !== void 0)
+        try {
+          await reference.binding.session.loadOlder?.(), this.syncChat();
+        } catch (error) {
+          this.toast(`${this.text("chatHistoryFailed")} ${errorMessage(error)}`.trim(), "error");
+        }
+    }
+    closeChat() {
+      this.releaseChat(), this.patch({ chatOpen: !1, chat: void 0 });
+    }
+    releaseChat() {
+      this.chatGeneration += 1, this.chatUnsubscribe?.(), this.chatSessionUnsubscribe?.(), this.chatUnsubscribe = void 0, this.chatSessionUnsubscribe = void 0, this.chatTarget = void 0;
+      let reference = this.chatRef;
+      this.chatRef = void 0;
+      try {
+        reference?.release();
+      } catch {
+      }
+    }
+    // ---- Host picker --------------------------------------------------------
+    openHostPicker() {
+      this.patch({ hostPickerOpen: !0 }), this.loadHosts(!1);
+    }
+    closeHostPicker() {
+      this.patch({ hostPickerOpen: !1 });
+    }
+    async loadHosts(force) {
+      if (this.deps.isHostcTunnel === !0) {
+        this.patch({
+          hosts: [],
+          hostsLoading: !1,
+          hostsError: this.text("hostsTunnelHint")
+        });
+        return;
+      }
+      if (!(this.state.hostsLoading && !force)) {
+        if (this.deps.control === void 0) {
+          this.patch({ hostsLoading: !1, hostsError: this.text("hostsUnavailable") });
+          return;
+        }
+        this.patch({ hostsLoading: !0, hostsError: void 0 });
+        try {
+          let devices = await this.deps.control("devices"), hosts = Array.isArray(devices) ? devices.filter((device) => typeof device == "object" && device !== null && typeof device.deviceId == "string" && typeof device.name == "string") : [];
+          this.patch({ hosts, hostsLoading: !1 });
+        } catch (error) {
+          this.patch({
+            hostsLoading: !1,
+            hostsError: `${this.text("hostsAuthHint")} ${errorMessage(error)}`.trim()
+          });
+        }
+      }
+    }
+    openRemoteLogin() {
+      this.patch({ hostPickerOpen: !1 });
+      try {
+        this.deps.openRemote?.();
+      } catch {
+      }
+    }
+    async connectHost(deviceId) {
+      if (this.state.connectingHost !== void 0) return;
+      if (this.deps.isHostcTunnel === !0) {
+        this.toast(this.text("hostsTunnelHint"), "error");
+        return;
+      }
+      if (this.deps.control === void 0) {
+        this.toast(this.text("hostsUnavailable"), "error");
+        return;
+      }
+      let connecting = deviceId ?? "local";
+      this.patch({ connectingHost: connecting, hostsError: void 0 });
+      try {
+        await this.deps.control("mode.set", deviceId === void 0 ? { mode: "local" } : { mode: "remote", targetDeviceId: deviceId });
+        try {
+          sessionStorage.setItem(LITE_REOPEN_KEY, "1");
+        } catch {
+        }
+        this.patch({ hostPickerOpen: !1 }), typeof location < "u" && location.reload();
+      } catch (error) {
+        this.patch({
+          connectingHost: void 0,
+          hostsError: `${this.text("hostsConnectFailed")} ${errorMessage(error)}`.trim()
+        }), this.toast(`${this.text("hostsConnectFailed")} ${errorMessage(error)}`.trim(), "error");
       }
     }
     async loadDetail(sessionId) {
@@ -11416,7 +11801,44 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     close: "\u5173\u95ED",
     closeLabel: "\u5173\u95ED\u8F7B\u91CF\u754C\u9762",
     openLite: "\u8F7B\u91CF\u754C\u9762",
-    backToChat: "\u8FD4\u56DE\u5BF9\u8BDD"
+    backToChat: "\u8FD4\u56DE\u5BF9\u8BDD",
+    chatUnavailable: "\u5BF9\u8BDD\u670D\u52A1\u6682\u4E0D\u53EF\u7528\u3002",
+    newSession: "\u65B0\u5EFA\u4F1A\u8BDD",
+    newSessionFailed: "\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\u3002",
+    chatLoading: "\u6B63\u5728\u52A0\u8F7D\u5BF9\u8BDD\u2026",
+    chatEmpty: "\u8FD8\u6CA1\u6709\u6D88\u606F\uFF0C\u53D1\u9001\u7B2C\u4E00\u6761\u6D88\u606F\u5F00\u59CB\u5BF9\u8BDD\u3002",
+    chatSendFailed: "\u53D1\u9001\u5931\u8D25\u3002",
+    chatStopped: "\u5DF2\u8BF7\u6C42\u505C\u6B62\u672C\u8F6E\u3002",
+    chatStopFailed: "\u505C\u6B62\u5931\u8D25\u3002",
+    chatHistoryFailed: "\u52A0\u8F7D\u66F4\u65E9\u5386\u53F2\u5931\u8D25\u3002",
+    chatPlaceholder: "\u8F93\u5165\u6D88\u606F\uFF0CEnter \u53D1\u9001\uFF0CShift+Enter \u6362\u884C\u2026",
+    chatSend: "\u53D1\u9001",
+    chatStop: "\u505C\u6B62",
+    chatBack: "\u8FD4\u56DE\u4F1A\u8BDD\u5217\u8868",
+    chatOlder: "\u52A0\u8F7D\u66F4\u65E9\u7684\u6D88\u606F",
+    chatReasoning: "\u601D\u8003\u8FC7\u7A0B",
+    chatThinking: "\u6B63\u5728\u601D\u8003\u2026",
+    chatPending: "\u53D1\u9001\u4E2D",
+    chatFull: "\u5B8C\u6574\u754C\u9762",
+    chatNoSession: "\u5148\u9009\u62E9\u4E00\u4E2A\u4F1A\u8BDD\u3002",
+    chatOnlyText: "\u57FA\u7840\u6A21\u5F0F\u4EC5\u53D1\u9001\u6587\u672C\u6D88\u606F\u3002",
+    switchHost: "\u5207\u6362\u4E3B\u673A",
+    hostsTitle: "\u9009\u62E9\u8FDC\u7A0B\u4E3B\u673A",
+    hostsHint: "\u8FDC\u7A0B\u4E3B\u673A\u5217\u8868\u7531\u539F\u63D2\u4EF6\u7684\u8BBE\u5907\u53D1\u73B0\u63D0\u4F9B\u3002",
+    hostsLocal: "\u672C\u673A",
+    hostsCurrent: "\u5F53\u524D",
+    hostsConnect: "\u8FDE\u63A5",
+    hostsConnecting: "\u8FDE\u63A5\u4E2D\u2026",
+    hostsLogin: "\u767B\u5F55 / \u914D\u5BF9\u8FDC\u7A0B\u8D26\u53F7",
+    hostsRefresh: "\u5237\u65B0\u4E3B\u673A",
+    hostsEmpty: "\u6CA1\u6709\u53D1\u73B0\u53EF\u7528\u7684\u8FDC\u7A0B\u4E3B\u673A\u3002",
+    hostsAuthHint: "\u9700\u8981\u5148\u5728\u539F Remote \u9762\u677F\u767B\u5F55\u6216\u5B8C\u6210\u8BBE\u5907\u914D\u5BF9\u3002",
+    hostsUnavailable: "\u4E3B\u673A\u53D1\u73B0\u670D\u52A1\u4E0D\u53EF\u7528\u3002",
+    hostsTunnelHint: "\u5F53\u524D\u9875\u9762\u901A\u8FC7\u8FDC\u7A0B Web \u96A7\u9053\u6253\u5F00\uFF0C\u4E0D\u80FD\u5728\u6B64\u5207\u6362 Host\u3002",
+    hostsConnectFailed: "\u8FDE\u63A5\u4E3B\u673A\u5931\u8D25\u3002",
+    hostsClose: "\u5173\u95ED",
+    hostOnline: "\u5728\u7EBF",
+    hostOffline: "\u79BB\u7EBF"
   }, EN = {
     openFailed: "Could not open it.",
     refreshDone: "Refreshed.",
@@ -11509,7 +11931,44 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
     close: "Close",
     closeLabel: "Close Remote Lite",
     openLite: "Lite UI",
-    backToChat: "Back to conversation"
+    backToChat: "Back to conversation",
+    chatUnavailable: "Chat is unavailable.",
+    newSession: "New session",
+    newSessionFailed: "Could not create a session.",
+    chatLoading: "Loading conversation\u2026",
+    chatEmpty: "No messages yet. Send one to start.",
+    chatSendFailed: "Could not send.",
+    chatStopped: "Stop requested.",
+    chatStopFailed: "Could not stop.",
+    chatHistoryFailed: "Could not load older history.",
+    chatPlaceholder: "Send a message. Enter sends, Shift+Enter adds a line\u2026",
+    chatSend: "Send",
+    chatStop: "Stop",
+    chatBack: "Back to sessions",
+    chatOlder: "Load older messages",
+    chatReasoning: "Reasoning",
+    chatThinking: "Thinking\u2026",
+    chatPending: "Sending",
+    chatFull: "Full UI",
+    chatNoSession: "Select a session first.",
+    chatOnlyText: "Basic mode sends text only.",
+    switchHost: "Switch Host",
+    hostsTitle: "Choose a Remote Host",
+    hostsHint: "The Host list comes from the original plugin\u2019s device discovery.",
+    hostsLocal: "This device",
+    hostsCurrent: "Current",
+    hostsConnect: "Connect",
+    hostsConnecting: "Connecting\u2026",
+    hostsLogin: "Sign in / pair account",
+    hostsRefresh: "Refresh Hosts",
+    hostsEmpty: "No Remote Hosts found.",
+    hostsAuthHint: "Sign in or complete device pairing in the original Remote panel first.",
+    hostsUnavailable: "Host discovery is unavailable.",
+    hostsTunnelHint: "This page runs through the Remote Web tunnel and cannot switch Hosts.",
+    hostsConnectFailed: "Could not connect to the Host.",
+    hostsClose: "Close",
+    hostOnline: "Online",
+    hostOffline: "Offline"
   };
   function isRecord2(value) {
     return typeof value == "object" && value !== null && !Array.isArray(value);
@@ -11682,6 +12141,285 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         h("path", { d: "M7 8h7M7 12h4M3 21h18M9 18v3M15 18v3" })
       );
     }
+    function ChatView(props) {
+      let { chat, lang, t, session } = props, [draft, setDraft] = React.useState(""), scrollRef = React.useRef(null), stick = React.useRef(!0), lastMessage = chat.messages[chat.messages.length - 1];
+      React.useEffect(() => {
+        stick.current = !0;
+        let element = scrollRef.current;
+        element !== null && (element.scrollTop = element.scrollHeight);
+      }, [chat.sessionId]), React.useEffect(() => {
+        let element = scrollRef.current;
+        if (element === null || !stick.current) return;
+        let frame = requestAnimationFrame(() => {
+          element.scrollTop = element.scrollHeight;
+        });
+        return () => cancelAnimationFrame(frame);
+      }, [chat.sessionId, chat.messages.length, chat.pending.length, lastMessage?.text, chat.running, chat.loading]);
+      let scroll = (event) => {
+        let element = event.target;
+        stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+      }, send = async () => {
+        let text = draft.trim();
+        if (!(text === "" || chat.sending || chat.loading)) {
+          setDraft("");
+          try {
+            await runtime.sendChat(text);
+          } catch {
+            setDraft((previous) => previous === "" ? text : previous);
+          }
+        }
+      }, modelSelect = () => {
+        let catalog = props.catalog;
+        if (catalog === void 0 || catalog.groups.length === 0) return null;
+        let value = props.currentModel === void 0 ? "" : `${props.currentModel.provider}::${props.currentModel.model}`;
+        return h("select", {
+          className: "dshRemoteLiteChatModel",
+          value,
+          title: t("selectModel"),
+          "aria-label": t("selectModel"),
+          disabled: chat.sending || chat.loading,
+          onChange: (event) => {
+            let [provider, model] = event.target.value.split("::"), effort = catalog.groups.find((group) => group.id === provider)?.models.find((item) => item.id === model)?.reasoning?.defaultEffort ?? props.currentModel?.reasoningEffort;
+            provider === void 0 || model === void 0 || provider === "" || model === "" || runtime.selectModel({
+              sessionId: session.id,
+              provider,
+              model,
+              ...effort === void 0 ? {} : { reasoningEffort: effort }
+            });
+          }
+        }, ...catalog.groups.map((group) => h(
+          "optgroup",
+          { key: group.id, label: group.name },
+          ...group.models.map((model) => h("option", { key: `${group.id}::${model.id}`, value: `${group.id}::${model.id}`, disabled: !1 }, model.name))
+        )));
+      }, messageView = (message, pending = !1) => {
+        if (message.role === "user")
+          return h(
+            "article",
+            { key: message.key, className: `dshRemoteLiteChatMessage isUser${pending ? " isPending" : ""}` },
+            h(
+              "div",
+              { className: "dshRemoteLiteChatBubble" },
+              h("div", { className: "dshRemoteLiteChatBubbleText" }, message.text),
+              h(
+                "div",
+                { className: "dshRemoteLiteChatBubbleMeta" },
+                message.steering === !0 ? h("span", { className: "dshRemoteLiteBadge" }, lang === "zh" ? "\u5F15\u5BFC" : "Steer") : null,
+                h("span", null, pending ? t("chatPending") : message.time === void 0 ? "" : formatTime(message.time, lang))
+              )
+            )
+          );
+        if (message.role === "assistant") {
+          let running = message.status === "running";
+          return h(
+            "article",
+            { key: message.key, className: `dshRemoteLiteChatMessage isAssistant${running ? " isStreaming" : ""}` },
+            h(
+              "div",
+              { className: "dshRemoteLiteChatBubble" },
+              message.reasoning === void 0 || message.reasoning === "" ? null : h(
+                "details",
+                { className: "dshRemoteLiteChatReasoning" },
+                h("summary", null, t("chatReasoning")),
+                h("div", { className: "dshRemoteLiteChatBubbleText" }, message.reasoning)
+              ),
+              message.text === "" ? null : h("div", { className: "dshRemoteLiteChatBubbleText" }, message.text),
+              message.interrupted === !0 ? h("div", { className: "dshRemoteLiteChatBubbleMeta isError" }, lang === "zh" ? "\u5DF2\u505C\u6B62" : "Stopped") : null,
+              h(
+                "div",
+                { className: "dshRemoteLiteChatBubbleMeta" },
+                message.status === "running" ? t("chatThinking") : message.time === void 0 ? "" : formatTime(message.time, lang)
+              )
+            )
+          );
+        }
+        if (message.role === "tool") {
+          let [title, ...rest] = message.text.split(`
+`);
+          return h(
+            "details",
+            { key: message.key, className: `dshRemoteLiteChatTool${message.status === "error" ? " isError" : ""}` },
+            h("summary", null, title),
+            h("pre", null, rest.join(`
+`))
+          );
+        }
+        return message.role === "error" ? h("div", { key: message.key, className: "dshRemoteLiteChatError", role: "alert" }, message.text) : h("div", { key: message.key, className: "dshRemoteLiteChatSystem" }, message.text);
+      }, messages = [
+        ...chat.messages.map((message) => messageView(message)),
+        ...chat.pending.map((pending) => messageView({
+          key: `pending:${pending.id}`,
+          role: "user",
+          text: pending.text,
+          time: pending.time
+        }, !0))
+      ], lastAssistantRunning = lastMessage?.role === "assistant" && lastMessage.status === "running";
+      return h(
+        "section",
+        { className: "dshRemoteLiteChat" },
+        h(
+          "header",
+          { className: "dshRemoteLiteChatHeader" },
+          h("button", {
+            type: "button",
+            className: "dshRemoteLiteSmallButton",
+            onClick: props.onBack
+          }, "\u2190 ", t("chatBack")),
+          h(
+            "div",
+            { className: "dshRemoteLiteChatTitle" },
+            h("strong", null, session.displayTitle),
+            chat.running ? h("span", { className: "dshRemoteLiteBadge isAccent" }, t("running")) : null
+          ),
+          modelSelect(),
+          chat.running ? h("button", {
+            type: "button",
+            className: "dshRemoteLiteSmallButton isDanger",
+            disabled: chat.stopping,
+            onClick: () => {
+              runtime.stopChat();
+            }
+          }, chat.stopping ? t("loading") : t("chatStop")) : null,
+          h("button", {
+            type: "button",
+            className: "dshRemoteLiteSmallButton",
+            title: t("openFull"),
+            onClick: props.onFull
+          }, t("chatFull"))
+        ),
+        h(
+          "div",
+          { className: "dshRemoteLiteChatScroll", ref: (element) => {
+            scrollRef.current = element;
+          }, onScroll: scroll },
+          chat.hasMore ? h("button", {
+            type: "button",
+            className: "dshRemoteLiteChatOlder",
+            onClick: () => {
+              runtime.loadOlderChat();
+            }
+          }, t("chatOlder")) : null,
+          chat.loading ? h("div", { className: "dshRemoteLiteChatEmpty" }, t("chatLoading")) : messages.length === 0 ? h("div", { className: "dshRemoteLiteChatEmpty" }, t("chatEmpty")) : h("div", { className: "dshRemoteLiteChatMessages" }, ...messages),
+          chat.error === void 0 ? null : h("div", { className: "dshRemoteLiteChatError" }, chat.error),
+          chat.running && !lastAssistantRunning ? h("div", { className: "dshRemoteLiteChatTyping" }, h("i", { "aria-hidden": !0 }), t("chatThinking")) : null
+        ),
+        h(
+          "div",
+          { className: "dshRemoteLiteChatComposer" },
+          h("textarea", {
+            rows: 2,
+            value: draft,
+            placeholder: t("chatPlaceholder"),
+            "aria-label": t("chatPlaceholder"),
+            disabled: chat.loading,
+            onInput: (event) => setDraft(event.target.value),
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              event.key !== "Enter" || event.shiftKey || event.isComposing || (event.preventDefault(), send());
+            }
+          }),
+          h(
+            "div",
+            { className: "dshRemoteLiteChatComposerActions" },
+            h("span", { className: "dshRemoteLiteChatHint" }, t("chatOnlyText")),
+            h("button", {
+              type: "button",
+              className: "dshRemoteLiteButton isPrimary",
+              disabled: draft.trim() === "" || chat.sending || chat.loading,
+              onClick: () => {
+                send();
+              }
+            }, chat.sending ? t("chatPending") : t("chatSend"))
+          )
+        )
+      );
+    }
+    function HostPicker(props) {
+      let { state, t } = props;
+      React.useEffect(() => {
+        let onKey = (event) => {
+          event.key === "Escape" && (event.preventDefault(), props.onClose());
+        };
+        return pageDocument.addEventListener("keydown", onKey), () => pageDocument.removeEventListener("keydown", onKey);
+      }, [props.onClose]);
+      let currentLocal = state.status?.mode !== "remote", currentRemoteId = state.status?.mode === "remote" ? state.status.target?.deviceId : void 0, hostRow = (host) => {
+        let current = currentRemoteId === host.deviceId, connecting = state.connectingHost === host.deviceId;
+        return h(
+          "div",
+          { key: host.deviceId, className: `dshRemoteLiteHostRow${current ? " isCurrent" : ""}` },
+          h("span", { className: `dshRemoteLiteHostPulse${host.online === !0 ? " isOnline" : ""}`, "aria-hidden": !0 }),
+          h(
+            "div",
+            { className: "dshRemoteLiteHostInfo" },
+            h("strong", null, host.name),
+            h("span", null, [host.platform, host.online === !0 ? t("hostOnline") : t("hostOffline")].filter(Boolean).join(" \xB7 "))
+          ),
+          current ? h("span", { className: "dshRemoteLiteBadge isAccent" }, t("hostsCurrent")) : h("button", {
+            type: "button",
+            className: "dshRemoteLiteSmallButton isPrimary",
+            disabled: state.connectingHost !== void 0,
+            onClick: () => {
+              runtime.connectHost(host.deviceId);
+            }
+          }, t(connecting ? "hostsConnecting" : "hostsConnect"))
+        );
+      };
+      return h(
+        "div",
+        { className: "dshRemoteLiteHostBackdrop", role: "presentation", onMouseDown: (event) => {
+          event.target === event.currentTarget && props.onClose();
+        } },
+        h(
+          "section",
+          { className: "dshRemoteLiteHostPicker", role: "dialog", "aria-modal": !0, "aria-label": t("hostsTitle") },
+          h(
+            "header",
+            null,
+            h(
+              "div",
+              null,
+              h("strong", null, t("hostsTitle")),
+              h("p", null, t("hostsHint"))
+            ),
+            h("button", { type: "button", className: "dshRemoteLiteIconButton", "aria-label": t("hostsClose"), onClick: props.onClose }, "\xD7")
+          ),
+          h(
+            "div",
+            { className: "dshRemoteLiteHostList" },
+            h(
+              "div",
+              { className: `dshRemoteLiteHostRow${currentLocal ? " isCurrent" : ""}` },
+              h("span", { className: `dshRemoteLiteHostPulse${state.online ? " isOnline" : ""}`, "aria-hidden": !0 }),
+              h(
+                "div",
+                { className: "dshRemoteLiteHostInfo" },
+                h("strong", null, t("hostsLocal")),
+                h("span", null, state.online ? t("hostOnline") : t("hostOffline"))
+              ),
+              currentLocal ? h("span", { className: "dshRemoteLiteBadge isAccent" }, t("hostsCurrent")) : h("button", {
+                type: "button",
+                className: "dshRemoteLiteSmallButton isPrimary",
+                disabled: state.connectingHost !== void 0,
+                onClick: () => {
+                  runtime.connectHost(void 0);
+                }
+              }, state.connectingHost === "local" ? t("hostsConnecting") : t("hostsConnect"))
+            ),
+            state.hostsLoading ? h("p", { className: "dshRemoteLiteMuted" }, t("loading")) : state.hosts.length === 0 ? h("p", { className: "dshRemoteLiteMuted" }, t("hostsEmpty")) : state.hosts.map(hostRow),
+            state.hostsError === void 0 ? null : h("div", { className: "dshRemoteLiteHostError", role: "alert" }, state.hostsError)
+          ),
+          h(
+            "footer",
+            null,
+            h("button", { type: "button", className: "dshRemoteLiteButton", disabled: state.hostsLoading, onClick: () => {
+              runtime.loadHosts(!0);
+            } }, t("hostsRefresh")),
+            h("button", { type: "button", className: "dshRemoteLiteButton isPrimary", onClick: () => runtime.openRemoteLogin() }, t("hostsLogin")),
+            h("button", { type: "button", className: "dshRemoteLiteButton", onClick: props.onClose }, t("hostsClose"))
+          )
+        )
+      );
+    }
     function Panel() {
       let state = useRuntimeState(), lang = runtime.lang, t = (key, vars) => fill(runtime.text(key), vars), index = runtime.cachedIndex(), workspaces = runtime.liveWorkspaces(), sessions = runtime.liveSessions(), stats = runtime.cache.stats(state.hostKey), files = runtime.files.stats(), scheduler = runtime.schedulerView(), status = state.status, remote = status?.mode === "remote", online = !remote || status?.connected !== !1, query = state.query.trim().toLowerCase(), modelQuery = state.modelQuery.trim().toLowerCase(), workspaceTitle = React.useMemo(() => {
         let map = /* @__PURE__ */ new Map();
@@ -11694,7 +12432,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
           let workspace = workspaceTitle.get(workspaceIdOf(session.id, workspaces) ?? "") ?? "", model = modelLabel(session, index.models);
           return session.displayTitle.toLowerCase().includes(query) || (session.cwd ?? "").toLowerCase().includes(query) || session.id.toLowerCase().includes(query) || workspace.toLowerCase().includes(query) || model.toLowerCase().includes(query);
         }).sort((left, right) => right.updatedAt - left.updatedAt);
-      }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models]), selectedSession = state.selectedSessionId === void 0 ? void 0 : sessions.find((session) => session.id === state.selectedSessionId) ?? index.sessions.find((session) => session.id === state.selectedSessionId), detail = state.detail ?? (selectedSession === void 0 ? void 0 : runtime.peekDetail(selectedSession.id)), currentModel = selectedSession === void 0 ? void 0 : effectiveModel(selectedSession, state.pendingModel, detail, index.models), catalog = index.models, groups = React.useMemo(() => catalog === void 0 ? [] : modelQuery === "" ? catalog.groups : catalog.groups.map((group) => ({
+      }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models]), selectedSession = state.selectedSessionId === void 0 ? void 0 : sessions.find((session) => session.id === state.selectedSessionId) ?? index.sessions.find((session) => session.id === state.selectedSessionId), chatting = state.chatOpen && selectedSession !== void 0, chat = chatting && state.chat?.sessionId === selectedSession.id ? state.chat : void 0, detail = state.detail ?? (selectedSession === void 0 ? void 0 : runtime.peekDetail(selectedSession.id)), currentModel = selectedSession === void 0 ? void 0 : effectiveModel(selectedSession, state.pendingModel, detail, index.models), catalog = index.models, groups = React.useMemo(() => catalog === void 0 ? [] : modelQuery === "" ? catalog.groups : catalog.groups.map((group) => ({
         ...group,
         models: group.models.filter((model) => model.name.toLowerCase().includes(modelQuery) || model.id.toLowerCase().includes(modelQuery) || group.name.toLowerCase().includes(modelQuery))
       })).filter((group) => group.models.length > 0), [catalog, modelQuery]), modelCount = catalog?.groups.reduce((count, group) => count + group.models.length, 0) ?? 0, loading = !(workspaces.length > 0 || sessions.length > 0) && (scheduler.running !== void 0 || !scheduler.idle), openLiteToast = (text, kind = "info") => runtime.toast(text, kind), copyPath = (path) => {
@@ -11988,7 +12726,18 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
             h("option", { value: "" }, t("allSessions")),
             ...workspaces.map((workspace) => h("option", { key: workspace.workspaceId, value: workspace.workspaceId }, workspace.title || workspace.path))
           ),
-          h("span", { className: "dshRemoteLiteSectionHint" }, t("sessionsHint"))
+          h(
+            "div",
+            { className: "dshRemoteLiteSectionTools" },
+            h("span", { className: "dshRemoteLiteSectionHint" }, t("sessionsHint")),
+            h("button", {
+              type: "button",
+              className: "dshRemoteLiteSmallButton isPrimary",
+              onClick: () => {
+                runtime.createSession();
+              }
+            }, "+ ", t("newSession"))
+          )
         ),
         scopedSessions.length === 0 ? h("div", { className: "dshRemoteLiteEmpty" }, t(query === "" ? "noSessions" : "noMatch")) : h(
           "div",
@@ -12079,10 +12828,22 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         ),
         h(
           "main",
-          { className: "dshRemoteLiteMain" },
-          state.tab === "workspaces" ? workspacesSection : state.tab === "sessions" ? sessionsSection : modelsSection
+          { className: `dshRemoteLiteMain${chatting ? " isChat" : ""}` },
+          chatting && selectedSession !== void 0 ? chat === void 0 ? h("div", { className: "dshRemoteLiteChatEmpty" }, t("chatLoading")) : h(ChatView, {
+            key: selectedSession.id,
+            session: selectedSession,
+            chat,
+            catalog,
+            currentModel,
+            lang,
+            t,
+            onBack: () => runtime.closeChat(),
+            onFull: () => {
+              runtime.openSession(selectedSession.id);
+            }
+          }) : state.tab === "workspaces" ? workspacesSection : state.tab === "sessions" ? sessionsSection : modelsSection
         ),
-        h("aside", { className: `dshRemoteLiteAside${selectedSession === void 0 ? " isIdle" : ""}` }, detailPane())
+        chatting ? null : h("aside", { className: `dshRemoteLiteAside${selectedSession === void 0 ? " isIdle" : ""}` }, detailPane())
       ), footer = h(
         "footer",
         { className: "dshRemoteLiteFooter" },
@@ -12125,7 +12886,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       );
       return h(
         "div",
-        { className: "dshRemoteLiteRoot" },
+        { className: `dshRemoteLiteRoot${chatting ? " isChatting" : ""}` },
         h(
           "header",
           { className: "dshRemoteLiteHeader" },
@@ -12141,11 +12902,18 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
                 { className: "dshRemoteLiteTitleLine" },
                 h("h1", null, t("title")),
                 h(
-                  "span",
-                  { className: `dshRemoteLiteHostChip${remote ? " isRemote" : ""}${online ? " isOnline" : ""}` },
+                  "button",
+                  {
+                    type: "button",
+                    className: `dshRemoteLiteHostChip${remote ? " isRemote" : ""}${online ? " isOnline" : ""}`,
+                    title: t("switchHost"),
+                    "aria-label": `${t("switchHost")}: ${remote ? status?.target?.name ?? t("remoteHost") : t("localHost")}`,
+                    onClick: () => runtime.openHostPicker()
+                  },
                   h("i", { "aria-hidden": !0 }),
                   remote ? status?.target?.name ?? t("remoteHost") : t("localHost"),
-                  h("span", { className: "dshRemoteLiteHostState" }, t(online ? "online" : "offline"))
+                  h("span", { className: "dshRemoteLiteHostState" }, t(online ? "online" : "offline")),
+                  h("span", { className: "dshRemoteLiteHostChevron", "aria-hidden": !0 }, "\u2304")
                 )
               ),
               h("p", null, t("subtitle"))
@@ -12197,7 +12965,8 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
           )
         ),
         body,
-        footer
+        footer,
+        state.hostPickerOpen ? h(HostPicker, { state, t, onClose: () => runtime.closeHostPicker() }) : null
       );
     }
     return { Panel, Icon, ToastHost };
@@ -12216,17 +12985,17 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
   function readSelection(projectionValues) {
     let value = projectionValues?.modelSelection;
     if (typeof value != "object" || value === null) return;
-    let record2 = value;
-    return selectionValue(record2.next) ?? selectionValue(record2.lastUsed);
+    let record3 = value;
+    return selectionValue(record3.next) ?? selectionValue(record3.lastUsed);
   }
   function selectionValue(value) {
     if (typeof value != "object" || value === null) return;
-    let record2 = value;
-    if (!(typeof record2.provider != "string" || typeof record2.model != "string"))
+    let record3 = value;
+    if (!(typeof record3.provider != "string" || typeof record3.model != "string"))
       return {
-        provider: record2.provider,
-        model: record2.model,
-        ...typeof record2.reasoningEffort == "string" ? { reasoningEffort: record2.reasoningEffort } : {}
+        provider: record3.provider,
+        model: record3.model,
+        ...typeof record3.reasoningEffort == "string" ? { reasoningEffort: record3.reasoningEffort } : {}
       };
   }
   function effectiveModel(session, pending, detail, catalog) {
@@ -12287,7 +13056,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
 .dshRemoteLiteSection{display:flex;flex-direction:column;gap:12px;min-height:100%}
 .dshRemoteLiteSectionHeading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .dshRemoteLiteSectionHeading h2{margin:0;font-size:14px;font-weight:650}
-.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}
+.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionTools{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
 .dshRemoteLiteCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
 .dshRemoteLiteCard{display:flex;flex-direction:column;min-width:0;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1);overflow:hidden;transition:border-color .12s,box-shadow .12s,transform .12s}
 .dshRemoteLiteCard:hover{border-color:color-mix(in srgb,var(--rl-brand) 25%,var(--rl-border));box-shadow:0 4px 14px color-mix(in srgb,#000 6%,transparent)}
@@ -12386,8 +13155,68 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
 @keyframes dshRemoteLiteSpin{to{transform:rotate(360deg)}}
 @keyframes dshRemoteLitePulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
 @keyframes dshRemoteLiteToastIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:226px minmax(0,1fr)}.dshRemoteLiteRoot.isChatting .dshRemoteLiteFooter{display:none}
+.dshRemoteLiteMain.isChat{padding:0;overflow:hidden;display:flex;min-height:0}
+.dshRemoteLiteHostChip{appearance:none;font:inherit;cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+.dshRemoteLiteHostChip:hover{border-color:color-mix(in srgb,var(--rl-brand) 38%,var(--rl-border));color:var(--rl-text)}
+.dshRemoteLiteHostChevron{color:var(--rl-tertiary);font-size:10px;margin-left:1px}
+.dshRemoteLiteChat{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;flex:1 1 auto;background:var(--rl-bg)}
+.dshRemoteLiteChatHeader{flex:0 0 auto;display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 42%,var(--rl-bg))}
+.dshRemoteLiteChatTitle{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 140px}
+.dshRemoteLiteChatTitle strong{min-width:0;font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteChatModel{height:28px;max-width:220px;min-width:0;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
+.dshRemoteLiteChatScroll{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px 18px 10px;scrollbar-gutter:auto}
+.dshRemoteLiteChatMessages{display:flex;flex-direction:column;gap:12px;max-width:840px;margin:0 auto;width:100%}
+.dshRemoteLiteChatOlder{display:flex;align-items:center;justify-content:center;min-height:28px;margin:0 auto 12px;padding:0 10px;border:1px solid var(--rl-border);border-radius:8px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
+.dshRemoteLiteChatOlder:hover{background:var(--rl-hover);color:var(--rl-text)}
+.dshRemoteLiteChatMessage{display:flex;min-width:0}
+.dshRemoteLiteChatMessage.isUser{justify-content:flex-end}
+.dshRemoteLiteChatMessage.isAssistant{justify-content:flex-start}
+.dshRemoteLiteChatBubble{max-width:min(86%,720px);min-width:0;display:flex;flex-direction:column;gap:5px;padding:9px 12px;border:1px solid var(--rl-border-soft);border-radius:12px;background:var(--rl-layer1);box-shadow:0 1px 2px rgba(0,0,0,.035)}
+.dshRemoteLiteChatMessage.isUser .dshRemoteLiteChatBubble{background:color-mix(in srgb,var(--rl-brand) 9%,var(--rl-layer1));border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);border-bottom-right-radius:4px}
+.dshRemoteLiteChatMessage.isAssistant .dshRemoteLiteChatBubble{border-bottom-left-radius:4px}
+.dshRemoteLiteChatMessage.isPending .dshRemoteLiteChatBubble{opacity:.7}
+.dshRemoteLiteChatBubbleText{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+.dshRemoteLiteChatBubbleMeta{display:flex;align-items:center;gap:6px;color:var(--rl-tertiary);font-size:10px;justify-content:flex-end}
+.dshRemoteLiteChatBubbleMeta.isError{color:var(--rl-error)}
+.dshRemoteLiteChatReasoning{border-radius:7px;background:color-mix(in srgb,var(--rl-layer3) 55%,transparent);padding:5px 7px}
+.dshRemoteLiteChatReasoning summary{cursor:pointer;color:var(--rl-tertiary);font-size:11px;user-select:none}
+.dshRemoteLiteChatReasoning[open] summary{margin-bottom:4px}
+.dshRemoteLiteChatReasoning .dshRemoteLiteChatBubbleText{color:var(--rl-secondary);font-size:12px}
+.dshRemoteLiteChatTool{border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer2) 55%,transparent);padding:5px 8px;color:var(--rl-secondary);font-size:11px}
+.dshRemoteLiteChatTool summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteChatTool pre{margin:6px 0 0;max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--rl-tertiary);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.dshRemoteLiteChatTool.isError{border-color:color-mix(in srgb,var(--rl-error) 32%,transparent);color:var(--rl-error)}
+.dshRemoteLiteChatError{margin:8px auto;padding:8px 10px;max-width:100%;border:1px solid color-mix(in srgb,var(--rl-error) 30%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;overflow-wrap:anywhere}
+.dshRemoteLiteChatSystem{margin:0 auto;color:var(--rl-tertiary);font-size:10px;text-align:center}
+.dshRemoteLiteChatEmpty{display:flex;align-items:center;justify-content:center;min-height:160px;height:100%;color:var(--rl-tertiary);font-size:12px;text-align:center;padding:20px}
+.dshRemoteLiteChatTyping{display:flex;align-items:center;gap:7px;margin:4px auto 0;color:var(--rl-tertiary);font-size:11px}
+.dshRemoteLiteChatTyping i{width:6px;height:6px;border-radius:50%;background:var(--rl-brand);animation:dshRemoteLitePulse 1s ease-in-out infinite}
+.dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
+.dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
+.dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
+.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
+.dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
+.dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
+.dshRemoteLiteHostPicker>header{flex:0 0 auto;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--rl-border-soft)}
+.dshRemoteLiteHostPicker>header strong{display:block;font-size:14px;font-weight:650}
+.dshRemoteLiteHostPicker>header p{margin:3px 0 0;color:var(--rl-secondary);font-size:11px;line-height:1.5}
+.dshRemoteLiteHostList{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 10px}
+.dshRemoteLiteHostRow{display:flex;align-items:center;gap:9px;min-width:0;padding:9px 8px;border:1px solid transparent;border-radius:9px}
+.dshRemoteLiteHostRow:hover{background:var(--rl-hover)}
+.dshRemoteLiteHostRow.isCurrent{border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);background:color-mix(in srgb,var(--rl-brand) 5%,transparent)}
+.dshRemoteLiteHostPulse{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--rl-tertiary)}
+.dshRemoteLiteHostPulse.isOnline{background:var(--rl-success);box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-success) 14%,transparent)}
+.dshRemoteLiteHostInfo{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:1px}
+.dshRemoteLiteHostInfo strong{min-width:0;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteHostInfo span{min-width:0;color:var(--rl-tertiary);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
+
 @media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}}
+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 .dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 @media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 `;
@@ -13205,6 +14034,9 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
           layout: () => ctx.get("layout"),
           statusFeed,
           locale: ctx.locale,
+          control,
+          openRemote,
+          isHostcTunnel,
           portal
         }, clientModuleId);
         ctx.effect(() => () => remoteLite.dispose(), "ds-harness-remote: lite runtime"), ctx.slots.inject("main", () => ctx.slots.register({

@@ -10,9 +10,12 @@ import {
   formatBytes,
   formatRelative,
   formatTime,
+  type LiteChatMessage,
+  type LiteChatState,
   type LitePendingModel,
   type LiteUiState,
   type LiteToast,
+  type RemoteDeviceLike,
   type RemoteLiteRuntime,
 } from './runtime.js'
 import type { LiteDetail, LiteModelCatalog, LiteSession, LiteWorkspace } from './cache.js'
@@ -90,6 +93,256 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
       h('path', { d: 'M7 8h7M7 12h4M3 21h18M9 18v3M15 18v3' }))
   }
 
+
+  function ChatView(props: {
+    session: LiteSession
+    chat: LiteChatState
+    catalog: LiteModelCatalog | undefined
+    currentModel: Selection | undefined
+    lang: 'zh' | 'en'
+    t: (key: string, vars?: Record<string, string | number>) => string
+    onBack: () => void
+    onFull: () => void
+  }): unknown {
+    const { chat, lang, t, session } = props
+    const [draft, setDraft] = React.useState('')
+    const scrollRef = React.useRef<HTMLElement | null>(null)
+    const stick = React.useRef(true)
+    const lastMessage = chat.messages[chat.messages.length - 1]
+
+    React.useEffect(() => {
+      stick.current = true
+      const element = scrollRef.current
+      if (element !== null) element.scrollTop = element.scrollHeight
+    }, [chat.sessionId])
+
+    React.useEffect(() => {
+      const element = scrollRef.current
+      if (element === null || !stick.current) return
+      const frame = requestAnimationFrame(() => { element.scrollTop = element.scrollHeight })
+      return () => cancelAnimationFrame(frame)
+    }, [chat.sessionId, chat.messages.length, chat.pending.length, lastMessage?.text, chat.running, chat.loading])
+
+    const scroll = (event: Event): void => {
+      const element = event.target as HTMLElement
+      stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+    }
+
+    const send = async (): Promise<void> => {
+      const text = draft.trim()
+      if (text === '' || chat.sending || chat.loading) return
+      setDraft('')
+      try {
+        await runtime.sendChat(text)
+      } catch {
+        setDraft(previous => previous === '' ? text : previous)
+      }
+    }
+
+    const modelSelect = (): unknown => {
+      const catalog = props.catalog
+      if (catalog === undefined || catalog.groups.length === 0) return null
+      const value = props.currentModel === undefined ? '' : `${props.currentModel.provider}::${props.currentModel.model}`
+      return h('select', {
+        className: 'dshRemoteLiteChatModel',
+        value,
+        title: t('selectModel'),
+        'aria-label': t('selectModel'),
+        disabled: chat.sending || chat.loading,
+        onChange: (event: Event) => {
+          const [provider, model] = (event.target as HTMLSelectElement).value.split('::')
+          const found = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
+          const effort = found?.reasoning?.defaultEffort ?? props.currentModel?.reasoningEffort
+          if (provider === undefined || model === undefined || provider === '' || model === '') return
+          void runtime.selectModel({
+            sessionId: session.id,
+            provider,
+            model,
+            ...(effort === undefined ? {} : { reasoningEffort: effort }),
+          })
+        },
+      }, ...catalog.groups.map(group => h('optgroup', { key: group.id, label: group.name },
+        ...group.models.map(model => h('option', { key: `${group.id}::${model.id}`, value: `${group.id}::${model.id}`, disabled: false }, model.name)))))
+    }
+
+    const messageView = (message: LiteChatMessage, pending = false): unknown => {
+      if (message.role === 'user') {
+        return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isUser${pending ? ' isPending' : ''}` },
+          h('div', { className: 'dshRemoteLiteChatBubble' },
+            h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
+            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
+              message.steering === true ? h('span', { className: 'dshRemoteLiteBadge' }, lang === 'zh' ? '引导' : 'Steer') : null,
+              h('span', null, pending ? t('chatPending') : message.time === undefined ? '' : formatTime(message.time, lang)))))
+      }
+      if (message.role === 'assistant') {
+        const running = message.status === 'running'
+        return h('article', { key: message.key, className: `dshRemoteLiteChatMessage isAssistant${running ? ' isStreaming' : ''}` },
+          h('div', { className: 'dshRemoteLiteChatBubble' },
+            message.reasoning === undefined || message.reasoning === ''
+              ? null
+              : h('details', { className: 'dshRemoteLiteChatReasoning' },
+                h('summary', null, t('chatReasoning')),
+                h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.reasoning)),
+            message.text === '' ? null : h('div', { className: 'dshRemoteLiteChatBubbleText' }, message.text),
+            message.interrupted === true ? h('div', { className: 'dshRemoteLiteChatBubbleMeta isError' }, lang === 'zh' ? '已停止' : 'Stopped') : null,
+            h('div', { className: 'dshRemoteLiteChatBubbleMeta' },
+              message.status === 'running' ? t('chatThinking') : message.time === undefined ? '' : formatTime(message.time, lang))))
+      }
+      if (message.role === 'tool') {
+        const [title, ...rest] = message.text.split('\n')
+        return h('details', { key: message.key, className: `dshRemoteLiteChatTool${message.status === 'error' ? ' isError' : ''}` },
+          h('summary', null, title),
+          h('pre', null, rest.join('\n')))
+      }
+      if (message.role === 'error') {
+        return h('div', { key: message.key, className: 'dshRemoteLiteChatError', role: 'alert' }, message.text)
+      }
+      return h('div', { key: message.key, className: 'dshRemoteLiteChatSystem' }, message.text)
+    }
+
+    const messages = [
+      ...chat.messages.map(message => messageView(message)),
+      ...chat.pending.map(pending => messageView({
+        key: `pending:${pending.id}`,
+        role: 'user',
+        text: pending.text,
+        time: pending.time,
+      }, true)),
+    ]
+    const lastAssistantRunning = lastMessage?.role === 'assistant' && lastMessage.status === 'running'
+
+    return h('section', { className: 'dshRemoteLiteChat' },
+      h('header', { className: 'dshRemoteLiteChatHeader' },
+        h('button', {
+          type: 'button',
+          className: 'dshRemoteLiteSmallButton',
+          onClick: props.onBack,
+        }, '← ', t('chatBack')),
+        h('div', { className: 'dshRemoteLiteChatTitle' },
+          h('strong', null, session.displayTitle),
+          chat.running ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('running')) : null),
+        modelSelect(),
+        chat.running
+          ? h('button', {
+            type: 'button',
+            className: 'dshRemoteLiteSmallButton isDanger',
+            disabled: chat.stopping,
+            onClick: () => { void runtime.stopChat() },
+          }, chat.stopping ? t('loading') : t('chatStop'))
+          : null,
+        h('button', {
+          type: 'button',
+          className: 'dshRemoteLiteSmallButton',
+          title: t('openFull'),
+          onClick: props.onFull,
+        }, t('chatFull'))),
+      h('div', { className: 'dshRemoteLiteChatScroll', ref: (element: HTMLElement | null) => { scrollRef.current = element }, onScroll: scroll },
+        chat.hasMore
+          ? h('button', {
+            type: 'button',
+            className: 'dshRemoteLiteChatOlder',
+            onClick: () => { void runtime.loadOlderChat() },
+          }, t('chatOlder'))
+          : null,
+        chat.loading
+          ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatLoading'))
+          : messages.length === 0
+            ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatEmpty'))
+            : h('div', { className: 'dshRemoteLiteChatMessages' }, ...messages),
+        chat.error === undefined ? null : h('div', { className: 'dshRemoteLiteChatError' }, chat.error),
+        chat.running && !lastAssistantRunning
+          ? h('div', { className: 'dshRemoteLiteChatTyping' }, h('i', { 'aria-hidden': true }), t('chatThinking'))
+          : null),
+      h('div', { className: 'dshRemoteLiteChatComposer' },
+        h('textarea', {
+          rows: 2,
+          value: draft,
+          placeholder: t('chatPlaceholder'),
+          'aria-label': t('chatPlaceholder'),
+          disabled: chat.loading,
+          onInput: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
+          onChange: (event: Event) => setDraft((event.target as HTMLTextAreaElement).value),
+          onKeyDown: (event: KeyboardEvent) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+            event.preventDefault()
+            void send()
+          },
+        }),
+        h('div', { className: 'dshRemoteLiteChatComposerActions' },
+          h('span', { className: 'dshRemoteLiteChatHint' }, t('chatOnlyText')),
+          h('button', {
+            type: 'button',
+            className: 'dshRemoteLiteButton isPrimary',
+            disabled: draft.trim() === '' || chat.sending || chat.loading,
+            onClick: () => { void send() },
+          }, chat.sending ? t('chatPending') : t('chatSend')))))
+  }
+
+  function HostPicker(props: {
+    state: LiteUiState
+    t: (key: string, vars?: Record<string, string | number>) => string
+    onClose: () => void
+  }): unknown {
+    const { state, t } = props
+    React.useEffect(() => {
+      const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') { event.preventDefault(); props.onClose() } }
+      document.addEventListener('keydown', onKey)
+      return () => document.removeEventListener('keydown', onKey)
+    }, [props.onClose])
+    const currentLocal = state.status?.mode !== 'remote'
+    const currentRemoteId = state.status?.mode === 'remote' ? state.status.target?.deviceId : undefined
+    const hostRow = (host: RemoteDeviceLike): unknown => {
+      const current = currentRemoteId === host.deviceId
+      const connecting = state.connectingHost === host.deviceId
+      return h('div', { key: host.deviceId, className: `dshRemoteLiteHostRow${current ? ' isCurrent' : ''}` },
+        h('span', { className: `dshRemoteLiteHostPulse${host.online === true ? ' isOnline' : ''}`, 'aria-hidden': true }),
+        h('div', { className: 'dshRemoteLiteHostInfo' },
+          h('strong', null, host.name),
+          h('span', null, [host.platform, host.online === true ? t('hostOnline') : t('hostOffline')].filter(Boolean).join(' · '))),
+        current
+          ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('hostsCurrent'))
+          : h('button', {
+            type: 'button',
+            className: 'dshRemoteLiteSmallButton isPrimary',
+            disabled: state.connectingHost !== undefined,
+            onClick: () => { void runtime.connectHost(host.deviceId) },
+          }, connecting ? t('hostsConnecting') : t('hostsConnect')))
+    }
+    return h('div', { className: 'dshRemoteLiteHostBackdrop', role: 'presentation', onMouseDown: (event: MouseEvent) => {
+      if (event.target === event.currentTarget) props.onClose()
+    } },
+      h('section', { className: 'dshRemoteLiteHostPicker', role: 'dialog', 'aria-modal': true, 'aria-label': t('hostsTitle') },
+        h('header', null,
+          h('div', null,
+            h('strong', null, t('hostsTitle')),
+            h('p', null, t('hostsHint'))),
+          h('button', { type: 'button', className: 'dshRemoteLiteIconButton', 'aria-label': t('hostsClose'), onClick: props.onClose }, '×')),
+        h('div', { className: 'dshRemoteLiteHostList' },
+          h('div', { className: `dshRemoteLiteHostRow${currentLocal ? ' isCurrent' : ''}` },
+            h('span', { className: `dshRemoteLiteHostPulse${state.online ? ' isOnline' : ''}`, 'aria-hidden': true }),
+            h('div', { className: 'dshRemoteLiteHostInfo' },
+              h('strong', null, t('hostsLocal')),
+              h('span', null, state.online ? t('hostOnline') : t('hostOffline'))),
+            currentLocal
+              ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('hostsCurrent'))
+              : h('button', {
+                type: 'button',
+                className: 'dshRemoteLiteSmallButton isPrimary',
+                disabled: state.connectingHost !== undefined,
+                onClick: () => { void runtime.connectHost(undefined) },
+              }, state.connectingHost === 'local' ? t('hostsConnecting') : t('hostsConnect'))),
+          state.hostsLoading
+            ? h('p', { className: 'dshRemoteLiteMuted' }, t('loading'))
+            : state.hosts.length === 0
+              ? h('p', { className: 'dshRemoteLiteMuted' }, t('hostsEmpty'))
+              : state.hosts.map(hostRow),
+          state.hostsError === undefined ? null : h('div', { className: 'dshRemoteLiteHostError', role: 'alert' }, state.hostsError)),
+        h('footer', null,
+          h('button', { type: 'button', className: 'dshRemoteLiteButton', disabled: state.hostsLoading, onClick: () => { void runtime.loadHosts(true) } }, t('hostsRefresh')),
+          h('button', { type: 'button', className: 'dshRemoteLiteButton isPrimary', onClick: () => runtime.openRemoteLogin() }, t('hostsLogin')),
+          h('button', { type: 'button', className: 'dshRemoteLiteButton', onClick: props.onClose }, t('hostsClose')))))
+  }
+
   function Panel(): unknown {
     const state = useRuntimeState()
     const lang = runtime.lang
@@ -144,6 +397,8 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
       ? undefined
       : sessions.find(session => session.id === state.selectedSessionId)
         ?? index.sessions.find(session => session.id === state.selectedSessionId)
+    const chatting = state.chatOpen && selectedSession !== undefined
+    const chat = chatting && state.chat?.sessionId === selectedSession.id ? state.chat : undefined
     const detail = state.detail ?? (selectedSession === undefined ? undefined : runtime.peekDetail(selectedSession.id))
     const currentModel = selectedSession === undefined ? undefined : effectiveModel(selectedSession, state.pendingModel, detail, index.models)
     const catalog = index.models
@@ -396,7 +651,13 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
         },
           h('option', { value: '' }, t('allSessions')),
           ...workspaces.map(workspace => h('option', { key: workspace.workspaceId, value: workspace.workspaceId }, workspace.title || workspace.path))),
-        h('span', { className: 'dshRemoteLiteSectionHint' }, t('sessionsHint'))),
+        h('div', { className: 'dshRemoteLiteSectionTools' },
+          h('span', { className: 'dshRemoteLiteSectionHint' }, t('sessionsHint')),
+          h('button', {
+            type: 'button',
+            className: 'dshRemoteLiteSmallButton isPrimary',
+            onClick: () => { void runtime.createSession() },
+          }, '+ ', t('newSession')))) ,
       scopedSessions.length === 0
         ? h('div', { className: 'dshRemoteLiteEmpty' }, query === '' ? t('noSessions') : t('noMatch'))
         : h('div', { className: 'dshRemoteLiteRows' },
@@ -459,9 +720,23 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           h('span', { className: 'dshRemoteLiteRailText' }, workspace.title || workspace.path),
           h('span', { className: 'dshRemoteLiteRailCount' }, String(workspace.sessionIds.length)))),
         filteredWorkspaces.length === 0 ? h('p', { className: 'dshRemoteLiteRailEmpty' }, query === '' ? t('noWorkspaces') : t('noMatch')) : null),
-      h('main', { className: 'dshRemoteLiteMain' },
-        state.tab === 'workspaces' ? workspacesSection : state.tab === 'sessions' ? sessionsSection : modelsSection),
-      h('aside', { className: `dshRemoteLiteAside${selectedSession === undefined ? ' isIdle' : ''}` }, detailPane()))
+      h('main', { className: `dshRemoteLiteMain${chatting ? ' isChat' : ''}` },
+        chatting && selectedSession !== undefined
+          ? chat === undefined
+            ? h('div', { className: 'dshRemoteLiteChatEmpty' }, t('chatLoading'))
+            : h(ChatView, {
+              key: selectedSession.id,
+              session: selectedSession,
+              chat,
+              catalog,
+              currentModel,
+              lang,
+              t,
+              onBack: () => runtime.closeChat(),
+              onFull: () => { void runtime.openSession(selectedSession.id) },
+            })
+          : state.tab === 'workspaces' ? workspacesSection : state.tab === 'sessions' ? sessionsSection : modelsSection),
+      chatting ? null : h('aside', { className: `dshRemoteLiteAside${selectedSession === undefined ? ' isIdle' : ''}` }, detailPane()))
 
     const footer = h('footer', { className: 'dshRemoteLiteFooter' },
       h('div', { className: 'dshRemoteLiteCacheStatus' },
@@ -499,17 +774,24 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           },
         }, t('clearCache'))))
 
-    return h('div', { className: 'dshRemoteLiteRoot' },
+    return h('div', { className: `dshRemoteLiteRoot${chatting ? ' isChatting' : ''}` },
       h('header', { className: 'dshRemoteLiteHeader' },
         h('div', { className: 'dshRemoteLiteHeaderTop' },
           h('span', { className: 'dshRemoteLiteTitleIcon' }, h(Icon, { size: 20 })),
           h('div', { className: 'dshRemoteLiteTitleGroup' },
             h('div', { className: 'dshRemoteLiteTitleLine' },
               h('h1', null, t('title')),
-              h('span', { className: `dshRemoteLiteHostChip${remote ? ' isRemote' : ''}${online ? ' isOnline' : ''}` },
+              h('button', {
+                type: 'button',
+                className: `dshRemoteLiteHostChip${remote ? ' isRemote' : ''}${online ? ' isOnline' : ''}`,
+                title: t('switchHost'),
+                'aria-label': `${t('switchHost')}: ${remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost')}`,
+                onClick: () => runtime.openHostPicker(),
+              },
                 h('i', { 'aria-hidden': true }),
                 remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'),
-                h('span', { className: 'dshRemoteLiteHostState' }, online ? t('online') : t('offline')))),
+                h('span', { className: 'dshRemoteLiteHostState' }, online ? t('online') : t('offline')),
+                h('span', { className: 'dshRemoteLiteHostChevron', 'aria-hidden': true }, '⌄'))),
             h('p', null, t('subtitle'))),
           h('label', { className: 'dshRemoteLiteSearch' },
             h('svg', { viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
@@ -541,7 +823,10 @@ export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
           tabButton('sessions', t('tabsSessions'), sessions.length),
           tabButton('models', t('tabsModels'), modelCount))),
       body,
-      footer)
+      footer,
+      state.hostPickerOpen
+        ? h(HostPicker, { state, t, onClose: () => runtime.closeHostPicker() })
+        : null)
 
   }
 
@@ -656,7 +941,7 @@ export const LITE_CSS = `
 .dshRemoteLiteSection{display:flex;flex-direction:column;gap:12px;min-height:100%}
 .dshRemoteLiteSectionHeading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .dshRemoteLiteSectionHeading h2{margin:0;font-size:14px;font-weight:650}
-.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}
+.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionTools{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
 .dshRemoteLiteCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
 .dshRemoteLiteCard{display:flex;flex-direction:column;min-width:0;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1);overflow:hidden;transition:border-color .12s,box-shadow .12s,transform .12s}
 .dshRemoteLiteCard:hover{border-color:color-mix(in srgb,var(--rl-brand) 25%,var(--rl-border));box-shadow:0 4px 14px color-mix(in srgb,#000 6%,transparent)}
@@ -755,8 +1040,68 @@ export const LITE_CSS = `
 @keyframes dshRemoteLiteSpin{to{transform:rotate(360deg)}}
 @keyframes dshRemoteLitePulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
 @keyframes dshRemoteLiteToastIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+
+.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:226px minmax(0,1fr)}.dshRemoteLiteRoot.isChatting .dshRemoteLiteFooter{display:none}
+.dshRemoteLiteMain.isChat{padding:0;overflow:hidden;display:flex;min-height:0}
+.dshRemoteLiteHostChip{appearance:none;font:inherit;cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+.dshRemoteLiteHostChip:hover{border-color:color-mix(in srgb,var(--rl-brand) 38%,var(--rl-border));color:var(--rl-text)}
+.dshRemoteLiteHostChevron{color:var(--rl-tertiary);font-size:10px;margin-left:1px}
+.dshRemoteLiteChat{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;flex:1 1 auto;background:var(--rl-bg)}
+.dshRemoteLiteChatHeader{flex:0 0 auto;display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 42%,var(--rl-bg))}
+.dshRemoteLiteChatTitle{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 140px}
+.dshRemoteLiteChatTitle strong{min-width:0;font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteChatModel{height:28px;max-width:220px;min-width:0;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
+.dshRemoteLiteChatScroll{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px 18px 10px;scrollbar-gutter:auto}
+.dshRemoteLiteChatMessages{display:flex;flex-direction:column;gap:12px;max-width:840px;margin:0 auto;width:100%}
+.dshRemoteLiteChatOlder{display:flex;align-items:center;justify-content:center;min-height:28px;margin:0 auto 12px;padding:0 10px;border:1px solid var(--rl-border);border-radius:8px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;cursor:pointer}
+.dshRemoteLiteChatOlder:hover{background:var(--rl-hover);color:var(--rl-text)}
+.dshRemoteLiteChatMessage{display:flex;min-width:0}
+.dshRemoteLiteChatMessage.isUser{justify-content:flex-end}
+.dshRemoteLiteChatMessage.isAssistant{justify-content:flex-start}
+.dshRemoteLiteChatBubble{max-width:min(86%,720px);min-width:0;display:flex;flex-direction:column;gap:5px;padding:9px 12px;border:1px solid var(--rl-border-soft);border-radius:12px;background:var(--rl-layer1);box-shadow:0 1px 2px rgba(0,0,0,.035)}
+.dshRemoteLiteChatMessage.isUser .dshRemoteLiteChatBubble{background:color-mix(in srgb,var(--rl-brand) 9%,var(--rl-layer1));border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);border-bottom-right-radius:4px}
+.dshRemoteLiteChatMessage.isAssistant .dshRemoteLiteChatBubble{border-bottom-left-radius:4px}
+.dshRemoteLiteChatMessage.isPending .dshRemoteLiteChatBubble{opacity:.7}
+.dshRemoteLiteChatBubbleText{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+.dshRemoteLiteChatBubbleMeta{display:flex;align-items:center;gap:6px;color:var(--rl-tertiary);font-size:10px;justify-content:flex-end}
+.dshRemoteLiteChatBubbleMeta.isError{color:var(--rl-error)}
+.dshRemoteLiteChatReasoning{border-radius:7px;background:color-mix(in srgb,var(--rl-layer3) 55%,transparent);padding:5px 7px}
+.dshRemoteLiteChatReasoning summary{cursor:pointer;color:var(--rl-tertiary);font-size:11px;user-select:none}
+.dshRemoteLiteChatReasoning[open] summary{margin-bottom:4px}
+.dshRemoteLiteChatReasoning .dshRemoteLiteChatBubbleText{color:var(--rl-secondary);font-size:12px}
+.dshRemoteLiteChatTool{border:1px solid var(--rl-border-soft);border-radius:8px;background:color-mix(in srgb,var(--rl-layer2) 55%,transparent);padding:5px 8px;color:var(--rl-secondary);font-size:11px}
+.dshRemoteLiteChatTool summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteChatTool pre{margin:6px 0 0;max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--rl-tertiary);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.dshRemoteLiteChatTool.isError{border-color:color-mix(in srgb,var(--rl-error) 32%,transparent);color:var(--rl-error)}
+.dshRemoteLiteChatError{margin:8px auto;padding:8px 10px;max-width:100%;border:1px solid color-mix(in srgb,var(--rl-error) 30%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;overflow-wrap:anywhere}
+.dshRemoteLiteChatSystem{margin:0 auto;color:var(--rl-tertiary);font-size:10px;text-align:center}
+.dshRemoteLiteChatEmpty{display:flex;align-items:center;justify-content:center;min-height:160px;height:100%;color:var(--rl-tertiary);font-size:12px;text-align:center;padding:20px}
+.dshRemoteLiteChatTyping{display:flex;align-items:center;gap:7px;margin:4px auto 0;color:var(--rl-tertiary);font-size:11px}
+.dshRemoteLiteChatTyping i{width:6px;height:6px;border-radius:50%;background:var(--rl-brand);animation:dshRemoteLitePulse 1s ease-in-out infinite}
+.dshRemoteLiteChatComposer{flex:0 0 auto;display:flex;align-items:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
+.dshRemoteLiteChatComposer textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:vertical;padding:8px 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-bg);color:var(--rl-text);font:inherit;font-size:13px;line-height:1.5}
+.dshRemoteLiteChatComposer textarea:focus{outline:none;border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
+.dshRemoteLiteChatComposerActions{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.dshRemoteLiteChatHint{color:var(--rl-tertiary);font-size:10px;white-space:nowrap}
+.dshRemoteLiteHostBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:var(--dsw-alias-bg-mask-3,rgba(0,0,0,.28))}
+.dshRemoteLiteHostPicker{box-sizing:border-box;width:min(560px,100%);max-height:min(640px,calc(100vh - 40px));display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--rl-border);border-radius:14px;background:var(--rl-layer1);box-shadow:0 20px 60px rgba(0,0,0,.22)}
+.dshRemoteLiteHostPicker>header{flex:0 0 auto;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--rl-border-soft)}
+.dshRemoteLiteHostPicker>header strong{display:block;font-size:14px;font-weight:650}
+.dshRemoteLiteHostPicker>header p{margin:3px 0 0;color:var(--rl-secondary);font-size:11px;line-height:1.5}
+.dshRemoteLiteHostList{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 10px}
+.dshRemoteLiteHostRow{display:flex;align-items:center;gap:9px;min-width:0;padding:9px 8px;border:1px solid transparent;border-radius:9px}
+.dshRemoteLiteHostRow:hover{background:var(--rl-hover)}
+.dshRemoteLiteHostRow.isCurrent{border-color:color-mix(in srgb,var(--rl-brand) 22%,transparent);background:color-mix(in srgb,var(--rl-brand) 5%,transparent)}
+.dshRemoteLiteHostPulse{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--rl-tertiary)}
+.dshRemoteLiteHostPulse.isOnline{background:var(--rl-success);box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-success) 14%,transparent)}
+.dshRemoteLiteHostInfo{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:1px}
+.dshRemoteLiteHostInfo strong{min-width:0;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteHostInfo span{min-width:0;color:var(--rl-tertiary);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dshRemoteLiteHostError{margin:8px 4px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--rl-error) 28%,transparent);border-radius:8px;background:color-mix(in srgb,var(--rl-error) 7%,transparent);color:var(--rl-error);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.dshRemoteLiteHostPicker>footer{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 40%,var(--rl-layer1))}
+
 @media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
-@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}}
+@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody,.dshRemoteLiteRoot.isChatting .dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}.dshRemoteLiteChatHeader{padding:8px 10px}.dshRemoteLiteChatScroll{padding:12px 10px 8px}.dshRemoteLiteChatComposer{padding:8px 10px;flex-wrap:wrap}.dshRemoteLiteChatComposerActions{width:100%;flex-direction:row;align-items:center;justify-content:space-between}.dshRemoteLiteChatHint{font-size:10px}.dshRemoteLiteChatBubble{max-width:92%}.dshRemoteLiteHostBackdrop{padding:10px}.dshRemoteLiteHostPicker{max-height:calc(100vh - 20px)}}
 .dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
 @media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
 `
