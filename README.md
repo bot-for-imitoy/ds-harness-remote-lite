@@ -1,5 +1,7 @@
 # Remote Lite — ds-harness-remote 的本地优先轻量 WebUI
 
+仓库：<https://github.com/bot-for-imitoy/ds-harness-remote-lite>
+
 在原版 [`ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) **0.6.12** 的浏览器客户端上增加了一套只展示 **工作区 / 会话 / 模型管理** 的轻量界面，并把远程数据做成“本机缓存优先 + 空闲预取 + 乐观交互”。
 
 ![Remote Lite 移动端布局](docs/remote-lite-demo.jpg)
@@ -108,7 +110,8 @@
 ## 3. 构建、测试与安装
 
 ```bash
-cd ds-harness-remote-webui
+git clone https://github.com/bot-for-imitoy/ds-harness-remote-lite.git
+cd ds-harness-remote-lite
 npm install
 npm test          # 调度器 / 缓存单测
 npm run build     # 输出 dist/client.js
