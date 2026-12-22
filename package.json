@@ -1,0 +1,30 @@
+{
+  "name": "ds-harness-remote-lite",
+  "version": "0.6.12-lite.1",
+  "private": true,
+  "type": "module",
+  "description": "Local-first Remote Lite Web UI and cache patch for the ds-harness-remote DSH plugin",
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "test": "node scripts/test-lite.mjs",
+    "install:client": "bash scripts/install-client.sh"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.0",
+    "qrcode": "1.5.4",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bot-for-imitoy/ds-harness-remote-lite.git"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "ds-harness-remote",
+    "remote-ui",
+    "offline-first",
+    "indexeddb"
+  ]
+}

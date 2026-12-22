@@ -1,0 +1,3608 @@
+diff --git a/packages/plugin/src/client-locale.ts b/packages/plugin/src/client-locale.ts
+index 0540570..9a69862 100644
+--- a/packages/plugin/src/client-locale.ts
++++ b/packages/plugin/src/client-locale.ts
+@@ -4,6 +4,7 @@ export const localeNamespace = 'ds-harness-remote'
+ export const en = {
+   downloadRemoteOriginal: 'Download remote original',
+   downloadRemoteOriginalFailed: 'Could not download the remote original.',
++  openLite: 'Lite UI',
+   uploadTooLarge: 'The file exceeds the current upload limit of {size}.',
+   relayUploadTooLarge: 'The file exceeds the current upload limit of {size}. Relay and TURN allow 20 MiB per file, or 100 MiB on connections with member upload support.',
+   serverSavedLive: 'Server address saved and applied.',
+@@ -516,6 +517,7 @@ export const en = {
+ export const zh: Record<keyof typeof en, string> = {
+   downloadRemoteOriginal: '下载远程原文件',
+   downloadRemoteOriginalFailed: '无法下载远程原文件。',
++  openLite: '轻量界面',
+   uploadTooLarge: '文件超过当前连接的单文件上传上限（{size}）。',
+   relayUploadTooLarge: '文件超过当前连接的单文件上传上限（{size}）。Relay 和 TURN 上传时，普通用户每个文件最多 20 MiB，支持会员额度的连接最多 100 MiB。',
+   serverSavedLive: '服务器地址已保存并生效。',
+@@ -1028,6 +1030,7 @@ export const zh: Record<keyof typeof en, string> = {
+ export const ru: Record<keyof typeof en, string> = {
+   downloadRemoteOriginal: 'Скачать исходный файл с удалённого устройства',
+   downloadRemoteOriginalFailed: 'Не удалось скачать исходный файл.',
++  openLite: 'Легкий интерфейс',
+   uploadTooLarge: 'Файл превышает текущий лимит загрузки ({size}).',
+   relayUploadTooLarge: 'Файл превышает текущий лимит загрузки ({size}). Через Relay и TURN лимит составляет 20 МиБ на файл или 100 МиБ, если соединение поддерживает лимит подписки.',
+   serverSavedLive: 'Адрес сервера сохранён и применён.',
+@@ -1540,6 +1543,7 @@ export const ru: Record<keyof typeof en, string> = {
+ export const uk: Record<keyof typeof en, string> = {
+   downloadRemoteOriginal: 'Завантажити оригінал із віддаленого пристрою',
+   downloadRemoteOriginalFailed: 'Не вдалося завантажити оригінал.',
++  openLite: 'Полегшений інтерфейс',
+   uploadTooLarge: 'Файл перевищує поточний ліміт завантаження ({size}).',
+   relayUploadTooLarge: 'Файл перевищує поточний ліміт завантаження ({size}). Через Relay і TURN ліміт становить 20 МіБ на файл або 100 МіБ, якщо з’єднання підтримує ліміт передплати.',
+   serverSavedLive: 'Адресу сервера збережено й застосовано.',
+diff --git a/packages/plugin/src/client.ts b/packages/plugin/src/client.ts
+index fad98a3..60b5373 100644
+--- a/packages/plugin/src/client.ts
++++ b/packages/plugin/src/client.ts
+@@ -28,6 +28,8 @@ import type {
+   WorkspacesClientServiceLike,
+ } from './client/types.js'
+ import { createRemoteWorkspaceAction } from './client/workspaces.js'
++import { createRemoteLite } from './client/lite/index.js'
++import { LITE_PANEL_ID } from './client/lite/runtime.js'
+ import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
+ import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-route-client.js'
+ import { DEFAULT_SIDEBAR_ENTRY, type SidebarEntryStyle } from './sidebar-entry.js'
+@@ -133,6 +135,8 @@ window.__ModuleLoader__.load({
+     const RemoteSessionHeaderAction = createRemoteSessionHeaderAction(React, portal)
+     const inject = [
+       'connection', 'slots', 'locale', 'workspaces', 'sessions',
++      // Remote Lite reads the shared model catalog and caches workspace files.
++      'remote', 'remote.models', 'remote.session', 'remote.workspaceFiles',
+     ]
+ 
+     function RemoteModeAction(props: {
+@@ -477,10 +481,59 @@ window.__ModuleLoader__.load({
+       })
+       ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
+       ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
+-      if (!isHostcTunnel) ctx.inject(['contextMenus'], menuContext => {
++      // Local-first management page. It reads the official Workspace, Session
++      // and model services, so Remote mode needs no parallel data path; the
++      // runtime only mirrors their snapshots into IndexedDB/localStorage and
++      // fills missing details while the page is idle.
++      const remoteLite = createRemoteLite(React as never, {
++        workspaces: ctx.workspaces as never,
++        sessions: ctx.sessions as never,
++        remote: () => ctx.get('remote') as never,
++        modelDirectories: () => ctx.get('modelDirectories'),
++        uiWorkspace: () => ctx.get('uiWorkspace') as never,
++        uiConversation: () => ctx.get('uiConversation') as never,
++        layout: () => ctx.get('layout') as never,
++        statusFeed,
++        locale: ctx.locale,
++        portal,
++      }, clientModuleId)
++      ctx.effect(() => () => remoteLite.dispose(), 'ds-harness-remote: lite runtime')
++      ctx.slots.inject('main', () => ctx.slots.register({
++        name: 'main',
++        key: LITE_PANEL_ID,
++        locale: localeNamespace,
++        inject: () => ({}),
++      }, remoteLite.Panel))
++      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
++        name: 'sidebar.panellist',
++        id: LITE_PANEL_ID,
++        order: 40,
++        label: () => ctx.locale.getLocale().active === 'zh' ? '轻量远程' : 'Remote Lite',
++      }, remoteLite.Icon))
++      ctx.slots.inject('shell.overlay', () => ctx.slots.register({
++        name: 'shell.overlay',
++        id: 'ds-harness-remote-lite-toasts',
++      }, remoteLite.ToastHost))
++      // A tiny entry point for diagnostics and for other local tools. The page
++      // remains reachable from the Remote popup and the sidebar panel list.
++      try {
++        ;(window as unknown as { __DSH_REMOTE_LITE__?: unknown }).__DSH_REMOTE_LITE__ = {
++          open: () => remoteLite.runtime.open(),
++          close: () => remoteLite.runtime.close(),
++          runtime: remoteLite.runtime,
++        }
++      } catch { /* a sandboxed page may reject the global */ }
++      ctx.inject(['contextMenus'], menuContext => {
+         const menus = menuContext.get<WorkspaceDownloadMenus>('contextMenus')
+         if (typeof menus?.register !== 'function') return
+-        menuContext.effect(() => installWorkspaceDownload(menus, statusFeed, control, t), 'ds-harness-remote: stream original files')
++        menuContext.effect(() => installWorkspaceDownload(menus, statusFeed, control, t, {
++          fileCache: remoteLite.runtime.files,
++          getHostKey: () => remoteLite.runtime.getSnapshot().hostKey,
++          getStatus: () => statusFeed.getSnapshot(),
++          getRemote: () => ctx.get('remote') as never,
++          text: key => remoteLite.runtime.text(key as never),
++          toast: (text, kind) => remoteLite.runtime.toast(text, kind),
++        }), 'ds-harness-remote: stream original files')
+       })
+       ctx.inject(['uiConversation', 'sidebarRight'], previewContext => {
+         const conversation = previewContext.get<MessageFileConversation>('uiConversation')
+@@ -678,6 +731,7 @@ window.__ModuleLoader__.load({
+           preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
+           sidebarEntry,
+           portal,
++          openLite: () => { remoteLite.runtime.open() },
+         }),
+       }, RemoteWorkspaceAction))
+       // rc.1 Plugins-page configuration surfaces. `plugins.item` is reserved
+diff --git a/packages/plugin/src/client/lite/app.ts b/packages/plugin/src/client/lite/app.ts
+new file mode 100644
+index 0000000..10a9a8f
+--- /dev/null
++++ b/packages/plugin/src/client/lite/app.ts
+@@ -0,0 +1,771 @@
++/**
++ * Remote Lite page and its global toast seat.
++ *
++ * The page never blocks a click on a network round trip: selection, tabs,
++ * search and the model checkmark update from local state first, while the
++ * runtime sends the authoritative request and rolls back on failure.
++ */
++
++import {
++  formatBytes,
++  formatRelative,
++  formatTime,
++  type LitePendingModel,
++  type LiteUiState,
++  type LiteToast,
++  type RemoteLiteRuntime,
++} from './runtime.js'
++import type { LiteDetail, LiteModelCatalog, LiteSession, LiteWorkspace } from './cache.js'
++
++type ReactLike = {
++  createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
++  Fragment: unknown
++  useState<T>(initial: T | (() => T)): [T, (value: T | ((previous: T) => T)) => void]
++  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
++  useMemo<T>(factory: () => T, deps: readonly unknown[]): T
++  useRef<T>(initial: T): { current: T }
++  useReducer<T>(reducer: (previous: T) => T, initial: T): [T, () => void]
++  useSyncExternalStore?<T>(subscribe: (listener: () => void) => () => void, getSnapshot: () => T, getServerSnapshot?: () => T): T
++}
++
++interface Selection {
++  readonly provider: string
++  readonly model: string
++  readonly reasoningEffort?: string
++}
++
++const MODEL_PLACEHOLDER = '—'
++
++export function createLiteApp(React: ReactLike, runtime: RemoteLiteRuntime): {
++  Panel: () => unknown
++  Icon: (props: { size?: number }) => unknown
++  ToastHost: () => unknown
++} {
++  const h = React.createElement
++
++  function useRuntimeState(): LiteUiState {
++    if (typeof React.useSyncExternalStore === 'function') {
++      return React.useSyncExternalStore(runtime.subscribe, runtime.getSnapshot, runtime.getSnapshot)
++    }
++    const [, force] = React.useReducer((value: number) => value + 1, 0)
++    React.useEffect(() => runtime.subscribe(force), [runtime])
++    return runtime.getSnapshot()
++  }
++
++  function useToasts(): readonly LiteToast[] {
++    if (typeof React.useSyncExternalStore === 'function') {
++      const version = useRuntimeState().revision
++      void version
++      return runtime.getToasts()
++    }
++    useRuntimeState()
++    return runtime.getToasts()
++  }
++
++  function ToastHost(): unknown {
++    const toasts = useToasts()
++    if (toasts.length === 0) return null
++    return h('div', { className: 'dshRemoteLiteToasts', role: 'status', 'aria-live': 'polite' },
++      ...toasts.map(toast => h('div', {
++        key: String(toast.id),
++        className: `dshRemoteLiteToast is-${toast.kind}`,
++      }, toast.text)))
++  }
++
++  function Icon(props: { size?: number }): unknown {
++    const size = props.size ?? 16
++    return h('svg', {
++      className: 'dshRemoteLiteGlyph',
++      width: size,
++      height: size,
++      viewBox: '0 0 24 24',
++      fill: 'none',
++      stroke: 'currentColor',
++      strokeWidth: 1.7,
++      strokeLinecap: 'round',
++      strokeLinejoin: 'round',
++      'aria-hidden': true,
++    },
++      h('rect', { x: 3, y: 4, width: 18, height: 14, rx: 2.5 }),
++      h('path', { d: 'M7 8h7M7 12h4M3 21h18M9 18v3M15 18v3' }))
++  }
++
++  function Panel(): unknown {
++    const state = useRuntimeState()
++    const lang = runtime.lang
++    const t = (key: Parameters<RemoteLiteRuntime['text']>[0], vars?: Record<string, string | number>): string =>
++      fill(runtime.text(key), vars)
++    const index = runtime.cachedIndex()
++    const workspaces = runtime.liveWorkspaces()
++    const sessions = runtime.liveSessions()
++    const stats = runtime.cache.stats(state.hostKey)
++    const files = runtime.files.stats()
++    const scheduler = runtime.schedulerView()
++    const status = state.status
++    const remote = status?.mode === 'remote'
++    const online = !remote || status?.connected !== false
++    const query = state.query.trim().toLowerCase()
++    const modelQuery = state.modelQuery.trim().toLowerCase()
++
++    const workspaceTitle = React.useMemo(() => {
++      const map = new Map<string, string>()
++      for (const workspace of workspaces) map.set(workspace.workspaceId, workspace.title || workspace.path)
++      return map
++    }, [workspaces])
++
++    const filteredWorkspaces = React.useMemo(() => {
++      if (query === '') return workspaces
++      return workspaces.filter(workspace =>
++        workspace.title.toLowerCase().includes(query)
++        || workspace.path.toLowerCase().includes(query))
++    }, [workspaces, query])
++
++    const scopedSessions = React.useMemo(() => {
++      const selected = state.selectedWorkspaceId
++      const workspaceSessionIds = selected === undefined
++        ? undefined
++        : new Set(workspaces.find(workspace => workspace.workspaceId === selected)?.sessionIds ?? [])
++      return sessions
++        .filter(session => workspaceSessionIds === undefined || workspaceSessionIds.has(session.id))
++        .filter(session => {
++          if (query === '') return true
++          const workspace = workspaceTitle.get(workspaceIdOf(session.id, workspaces) ?? '') ?? ''
++          const model = modelLabel(session, index.models)
++          return session.displayTitle.toLowerCase().includes(query)
++            || (session.cwd ?? '').toLowerCase().includes(query)
++            || session.id.toLowerCase().includes(query)
++            || workspace.toLowerCase().includes(query)
++            || model.toLowerCase().includes(query)
++        })
++        .sort((left, right) => right.updatedAt - left.updatedAt)
++    }, [sessions, workspaces, state.selectedWorkspaceId, query, workspaceTitle, index.models])
++
++    const selectedSession = state.selectedSessionId === undefined
++      ? undefined
++      : sessions.find(session => session.id === state.selectedSessionId)
++        ?? index.sessions.find(session => session.id === state.selectedSessionId)
++    const detail = state.detail ?? (selectedSession === undefined ? undefined : runtime.peekDetail(selectedSession.id))
++    const currentModel = selectedSession === undefined ? undefined : effectiveModel(selectedSession, state.pendingModel, detail, index.models)
++    const catalog = index.models
++    const groups = React.useMemo(() => {
++      if (catalog === undefined) return []
++      if (modelQuery === '') return catalog.groups
++      return catalog.groups
++        .map(group => ({
++          ...group,
++          models: group.models.filter(model =>
++            model.name.toLowerCase().includes(modelQuery)
++            || model.id.toLowerCase().includes(modelQuery)
++            || group.name.toLowerCase().includes(modelQuery)),
++        }))
++        .filter(group => group.models.length > 0)
++    }, [catalog, modelQuery])
++
++    const modelCount = catalog?.groups.reduce((count, group) => count + group.models.length, 0) ?? 0
++    const hasData = workspaces.length > 0 || sessions.length > 0
++    const loading = !hasData && (scheduler.running !== undefined || !scheduler.idle)
++
++    const openLiteToast = (text: string, kind: LiteToast['kind'] = 'info'): void => runtime.toast(text, kind)
++
++    const copyPath = (path: string): void => {
++      try {
++        void navigator.clipboard?.writeText(path).then(
++          () => openLiteToast(runtime.text('copied'), 'success'),
++          () => openLiteToast(runtime.text('fileCacheFailed'), 'error'),
++        )
++      } catch {
++        openLiteToast(runtime.text('fileCacheFailed'), 'error')
++      }
++    }
++
++    const tabButton = (tab: 'workspaces' | 'sessions' | 'models', label: string, count: number): unknown =>
++      h('button', {
++        type: 'button',
++        key: tab,
++        className: `dshRemoteLiteTab${state.tab === tab ? ' isActive' : ''}`,
++        'aria-selected': state.tab === tab,
++        role: 'tab',
++        onClick: () => runtime.setTab(tab),
++      }, h('span', null, label), h('span', { className: 'dshRemoteLiteTabCount' }, String(count)))
++
++    const sessionRow = (session: LiteSession): unknown => {
++      const active = state.selectedSessionId === session.id
++      const workspaceId = workspaceIdOf(session.id, workspaces)
++      const workspaceName = workspaceId === undefined ? '' : workspaceTitle.get(workspaceId) ?? ''
++      const model = effectiveModel(session, state.pendingModel, runtime.peekDetail(session.id), index.models)
++      return h('article', {
++        key: session.id,
++        className: `dshRemoteLiteRow${active ? ' isSelected' : ''}${session.running ? ' isRunning' : ''}`,
++        tabIndex: 0,
++        role: 'button',
++        'aria-pressed': active,
++        onClick: () => runtime.selectSession(session.id),
++        onDoubleClick: () => { void runtime.openSession(session.id) },
++        onKeyDown: (event: KeyboardEvent) => {
++          if (event.key === 'Enter') { event.preventDefault(); void runtime.openSession(session.id) }
++          else if (event.key === ' ') { event.preventDefault(); runtime.selectSession(session.id) }
++        },
++      },
++        h('span', { className: `dshRemoteLiteDot${session.running ? ' isRunning' : session.blank ? ' isBlank' : ''}`, 'aria-hidden': true }),
++        h('div', { className: 'dshRemoteLiteRowMain' },
++          h('div', { className: 'dshRemoteLiteRowTitleLine' },
++            h('strong', { className: 'dshRemoteLiteRowTitle', title: session.displayTitle }, session.displayTitle),
++            session.running ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('running')) : null,
++            session.blank ? h('span', { className: 'dshRemoteLiteBadge' }, t('blank')) : null),
++          h('div', { className: 'dshRemoteLiteRowMeta' },
++            workspaceName === '' ? null : h('span', { className: 'dshRemoteLiteMetaItem' }, h('span', { className: 'dshRemoteLiteMetaLabel' }, t('workspace')), workspaceName),
++            h('span', { className: 'dshRemoteLiteMetaItem' }, h('span', { className: 'dshRemoteLiteMetaLabel' }, t('model')), model?.model ?? MODEL_PLACEHOLDER),
++            h('span', { className: 'dshRemoteLiteMetaItem' }, formatRelative(session.updatedAt, lang)))),
++        h('div', { className: 'dshRemoteLiteRowActions' },
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton',
++            onClick: (event: MouseEvent) => { event.stopPropagation(); runtime.selectSession(session.id) },
++          }, t('details')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton isPrimary',
++            onClick: (event: MouseEvent) => { event.stopPropagation(); void runtime.openSession(session.id) },
++          }, t('open'))))
++    }
++
++    const workspaceCard = (workspace: LiteWorkspace): unknown => {
++      const count = workspace.sessionIds.length
++      return h('article', {
++        key: workspace.workspaceId,
++        className: `dshRemoteLiteCard${state.selectedWorkspaceId === workspace.workspaceId ? ' isSelected' : ''}`,
++      },
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteCardMain',
++          onClick: () => runtime.selectWorkspace(workspace.workspaceId),
++        },
++          h('div', { className: 'dshRemoteLiteCardTitle' }, workspace.title || workspace.path),
++          h('div', { className: 'dshRemoteLiteCardPath', title: workspace.path }, workspace.path),
++          h('div', { className: 'dshRemoteLiteCardMeta' },
++            h('span', null, t('sessionCount', { count })),
++            h('span', null, formatRelative(Date.parse(workspace.updatedAt), lang)))),
++        h('div', { className: 'dshRemoteLiteCardActions' },
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton',
++            onClick: () => runtime.selectWorkspace(workspace.workspaceId),
++          }, t('viewSessions')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteSmallButton isPrimary',
++            onClick: () => { void runtime.openWorkspace(workspace.workspaceId) },
++          }, t('openWorkspace')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteIconButton',
++            title: t('copyPath'),
++            'aria-label': t('copyPath'),
++            onClick: () => copyPath(workspace.path),
++          }, '⧉')))
++    }
++
++    const modelRow = (providerId: string, providerName: string, model: LiteModelCatalog['groups'][number]['models'][number]): unknown => {
++      if (selectedSession === undefined) {
++        return h('div', { key: `${providerId}:${model.id}`, className: 'dshRemoteLiteModelRow isReadonly' },
++          h('span', { className: 'dshRemoteLiteModelName' }, model.name),
++          h('span', { className: 'dshRemoteLiteModelId' }, model.id),
++          model.badge === undefined ? null : h('span', { className: 'dshRemoteLiteBadge' }, String(model.badge)))
++      }
++      const selected = currentModel?.provider === providerId && currentModel.model === model.id
++      const pending = state.pendingModel?.sessionId === selectedSession.id
++        && state.pendingModel.provider === providerId && state.pendingModel.model === model.id
++      return h('button', {
++        key: `${providerId}:${model.id}`,
++        type: 'button',
++        className: `dshRemoteLiteModelRow${selected ? ' isSelected' : ''}${pending ? ' isPending' : ''}`,
++        disabled: pending,
++        onClick: () => {
++          if (selected && model.reasoning === undefined) return
++          const effort = model.reasoning?.defaultEffort ?? currentModel?.reasoningEffort
++          void runtime.selectModel({
++            sessionId: selectedSession.id,
++            provider: providerId,
++            model: model.id,
++            ...(effort === undefined ? {} : { reasoningEffort: effort }),
++          })
++        },
++      },
++        h('span', { className: 'dshRemoteLiteCheck', 'aria-hidden': true }, selected ? '✓' : ''),
++        h('span', { className: 'dshRemoteLiteModelBody' },
++          h('span', { className: 'dshRemoteLiteModelName' }, model.name),
++          h('span', { className: 'dshRemoteLiteModelMeta' },
++            h('span', { className: 'dshRemoteLiteModelId' }, model.id),
++            model.description === undefined ? null : h('span', { className: 'dshRemoteLiteModelDescription' }, model.description))),
++        model.badge === undefined ? null : h('span', { className: 'dshRemoteLiteBadge' }, String(model.badge)),
++        pending ? h('span', { className: 'dshRemoteLiteSpinner', 'aria-label': t('loading') }) : null)
++    }
++
++    const modelEffortRow = (): unknown => {
++      if (selectedSession === undefined || currentModel === undefined || catalog === undefined) return null
++      const group = catalog.groups.find(item => item.id === currentModel.provider)
++      const model = group?.models.find(item => item.id === currentModel.model)
++      if (model?.reasoning === undefined || model.reasoning.efforts.length === 0) return null
++      return h('label', { className: 'dshRemoteLiteEffort' },
++        h('span', { className: 'dshRemoteLiteEffortLabel' }, t('reasoning')),
++        h('select', {
++          value: currentModel.reasoningEffort ?? model.reasoning.defaultEffort ?? '',
++          disabled: state.pendingModel?.sessionId === selectedSession.id,
++          onChange: (event: Event) => {
++            const effort = (event.target as HTMLSelectElement).value
++            void runtime.selectModel({
++              sessionId: selectedSession.id,
++              provider: currentModel.provider,
++              model: currentModel.model,
++              ...(effort === '' ? {} : { reasoningEffort: effort }),
++            })
++          },
++        },
++          model.reasoning.efforts.map(effort => h('option', { key: effort.id, value: effort.id }, effort.name || effort.id))))
++    }
++
++    const detailPane = (): unknown => {
++      if (selectedSession === undefined) {
++        return h('section', { className: 'dshRemoteLiteAsideCard' },
++          h('h3', null, t('details')),
++          h('p', { className: 'dshRemoteLiteMuted' }, t('detailsHint')),
++          h('dl', { className: 'dshRemoteLiteFacts' },
++            h('div', null, h('dt', null, t('workspace')), h('dd', null, remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'))),
++            h('div', null, h('dt', null, t('sessionCount', { count: sessions.length })), h('dd', null, stats.savedAt === 0 ? t('cacheNever') : t('cacheLastSync', { time: formatTime(stats.savedAt, lang) }))),
++            h('div', null, h('dt', null, t('model')), h('dd', null, modelCount === 0 ? t('noModels') : `${modelCount}`))),
++          remote ? null : h('p', { className: 'dshRemoteLiteNotice' }, t('localOnlyNotice')))
++      }
++      const workspaceId = workspaceIdOf(selectedSession.id, workspaces)
++      const workspaceName = workspaceId === undefined ? undefined : workspaceTitle.get(workspaceId)
++      const model = effectiveModel(selectedSession, state.pendingModel, detail, index.models)
++      const modelInfo = model === undefined ? undefined : findModel(catalog, model)
++      const detailValues = detail?.projectionValues
++      const lastTurn = typeof detailValues?.lastTurn === 'number' ? detailValues.lastTurn : undefined
++      const detailCached = detail !== undefined
++      return h('section', { className: 'dshRemoteLiteAsideCard' },
++        h('div', { className: 'dshRemoteLiteAsideHeading' },
++          h('h3', null, t('details')),
++          h('span', { className: `dshRemoteLiteCacheChip${detailCached ? ' isCached' : ''}` },
++            detailCached ? t('detailsCached') : state.detailLoading ? t('loading') : t('notCached'))),
++        h('div', { className: 'dshRemoteLiteDetailTitle' }, selectedSession.displayTitle),
++        h('div', { className: 'dshRemoteLiteRowMeta isWrapped' },
++          workspaceName === undefined ? null : h('span', { className: 'dshRemoteLiteMetaItem' }, h('span', { className: 'dshRemoteLiteMetaLabel' }, t('workspace')), workspaceName),
++          h('span', { className: 'dshRemoteLiteMetaItem' }, formatRelative(selectedSession.updatedAt, lang)),
++          selectedSession.running ? h('span', { className: 'dshRemoteLiteBadge isAccent' }, t('running')) : h('span', { className: 'dshRemoteLiteBadge' }, t('idle'))),
++        h('dl', { className: 'dshRemoteLiteFacts' },
++          h('div', null, h('dt', null, t('path')), h('dd', { className: 'isMono', title: selectedSession.cwd ?? selectedSession.id }, selectedSession.cwd ?? selectedSession.id)),
++          h('div', null, h('dt', null, t('model')), h('dd', null, model === undefined ? MODEL_PLACEHOLDER : `${modelInfo?.group.name ?? model.provider} / ${modelInfo?.model.name ?? model.model}`)),
++          model?.reasoningEffort === undefined ? null : h('div', null, h('dt', null, t('reasoning')), h('dd', null, modelInfo?.model.reasoning?.efforts.find(effort => effort.id === model.reasoningEffort)?.name ?? model.reasoningEffort)),
++          lastTurn === undefined ? null : h('div', null, h('dt', null, t('lastTurn')), h('dd', null, `${lastTurn}`)),
++          state.detailLoading ? h('div', null, h('dt', null, t('loading')), h('dd', null, t('detailsLoading'))) : null),
++        h('div', { className: 'dshRemoteLiteAsideActions' },
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteButton isPrimary',
++            onClick: () => { void runtime.openSession(selectedSession.id) },
++          }, t('openFull')),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteButton',
++            onClick: () => { void runtime.cacheSessionFiles(selectedSession.id) },
++          }, t('cacheFiles'))),
++        h('div', { className: 'dshRemoteLiteFileStats' },
++          t('filesCached', { count: files.files, size: formatBytes(files.bytes) }),
++          h('p', null, t('filesHint'))))
++    }
++
++    const workspacesSection = h('section', { className: 'dshRemoteLiteSection' },
++      h('div', { className: 'dshRemoteLiteSectionHeading' },
++        h('h2', null, t('tabsWorkspaces')),
++        h('span', null, t('workspacesHint'))),
++      filteredWorkspaces.length === 0
++        ? h('div', { className: 'dshRemoteLiteEmpty' }, query === '' ? t('noWorkspaces') : t('noMatch'))
++        : h('div', { className: 'dshRemoteLiteCards' }, ...filteredWorkspaces.map(workspaceCard)))
++
++    const sessionsSection = h('section', { className: 'dshRemoteLiteSection isList' },
++      h('div', { className: 'dshRemoteLiteSectionHeading' },
++        h('h2', null, state.selectedWorkspaceId === undefined ? t('allSessions') : workspaceTitle.get(state.selectedWorkspaceId) ?? t('tabsSessions')),
++        h('select', {
++          className: 'dshRemoteLiteMobileWorkspace',
++          value: state.selectedWorkspaceId ?? '',
++          'aria-label': t('tabsWorkspaces'),
++          onChange: (event: Event) => {
++            const value = (event.target as HTMLSelectElement).value
++            runtime.selectWorkspace(value === '' ? undefined : value)
++          },
++        },
++          h('option', { value: '' }, t('allSessions')),
++          ...workspaces.map(workspace => h('option', { key: workspace.workspaceId, value: workspace.workspaceId }, workspace.title || workspace.path))),
++        h('span', { className: 'dshRemoteLiteSectionHint' }, t('sessionsHint'))),
++      scopedSessions.length === 0
++        ? h('div', { className: 'dshRemoteLiteEmpty' }, query === '' ? t('noSessions') : t('noMatch'))
++        : h('div', { className: 'dshRemoteLiteRows' },
++          ...scopedSessions.slice(0, 300).map(sessionRow),
++          scopedSessions.length > 300
++            ? h('p', { className: 'dshRemoteLiteMuted' }, `${300} / ${scopedSessions.length}`)
++            : null))
++
++    const failuresBlock = catalog !== undefined && catalog.failures.length > 0
++      ? h('details', { className: 'dshRemoteLiteFailures' },
++        h('summary', null, t('providerFailures')),
++        ...catalog.failures.map(failure => h('p', { key: failure.id }, `${failure.name}: ${failure.message}`)))
++      : null
++
++    const modelsSection = h('section', { className: 'dshRemoteLiteSection' },
++      h('div', { className: 'dshRemoteLiteSectionHeading' },
++        h('h2', null, t('tabsModels')),
++        h('span', null, t('modelsHint'))),
++      h('div', { className: 'dshRemoteLiteModelHeader' },
++        h('label', { className: 'dshRemoteLiteSearch isSmall' },
++          h('input', {
++            type: 'search',
++            value: state.modelQuery,
++            placeholder: t('searchModels'),
++            'aria-label': t('searchModels'),
++            onChange: (event: Event) => runtime.setModelQuery((event.target as HTMLInputElement).value),
++          })),
++        selectedSession === undefined
++          ? h('span', { className: 'dshRemoteLiteMuted' }, t('selectSessionForModel'))
++          : h('span', { className: 'dshRemoteLiteSelectedModel' },
++            t('model'), ': ', currentModel === undefined ? MODEL_PLACEHOLDER : findModel(catalog, currentModel)?.model.name ?? currentModel.model)),
++      modelEffortRow(),
++      state.modelLoading ? h('div', { className: 'dshRemoteLiteInlineLoading' }, t('loading')) : null,
++      groups.length === 0
++        ? h('div', { className: 'dshRemoteLiteEmpty' }, catalog === undefined ? t('noModels') : t('noMatch'))
++        : h('div', { className: 'dshRemoteLiteModelGroups' },
++          ...groups.map(group => h('section', { key: group.id, className: 'dshRemoteLiteModelGroup' },
++            h('h3', null, h('span', null, group.name), h('span', { className: 'dshRemoteLiteBadge' }, String(group.models.length))),
++            ...group.models.map(model => modelRow(group.id, group.name, model))))),
++      failuresBlock)
++
++    const body = h('div', { className: 'dshRemoteLiteBody' },
++      h('nav', { className: 'dshRemoteLiteRail', 'aria-label': t('tabsWorkspaces') },
++        h('button', {
++          type: 'button',
++          className: `dshRemoteLiteRailItem${state.selectedWorkspaceId === undefined ? ' isSelected' : ''}`,
++          onClick: () => runtime.selectWorkspace(undefined),
++        },
++          h('span', { className: 'dshRemoteLiteRailGlyph' }, '◈'),
++          h('span', { className: 'dshRemoteLiteRailText' }, t('allSessions')),
++          h('span', { className: 'dshRemoteLiteRailCount' }, String(sessions.length))),
++        ...filteredWorkspaces.map(workspace => h('button', {
++          key: workspace.workspaceId,
++          type: 'button',
++          className: `dshRemoteLiteRailItem${state.selectedWorkspaceId === workspace.workspaceId ? ' isSelected' : ''}`,
++          title: workspace.path,
++          onClick: () => runtime.selectWorkspace(workspace.workspaceId),
++        },
++          h('span', { className: 'dshRemoteLiteRailGlyph' }, '▤'),
++          h('span', { className: 'dshRemoteLiteRailText' }, workspace.title || workspace.path),
++          h('span', { className: 'dshRemoteLiteRailCount' }, String(workspace.sessionIds.length)))),
++        filteredWorkspaces.length === 0 ? h('p', { className: 'dshRemoteLiteRailEmpty' }, query === '' ? t('noWorkspaces') : t('noMatch')) : null),
++      h('main', { className: 'dshRemoteLiteMain' },
++        state.tab === 'workspaces' ? workspacesSection : state.tab === 'sessions' ? sessionsSection : modelsSection),
++      h('aside', { className: `dshRemoteLiteAside${selectedSession === undefined ? ' isIdle' : ''}` }, detailPane()))
++
++    const footer = h('footer', { className: 'dshRemoteLiteFooter' },
++      h('div', { className: 'dshRemoteLiteCacheStatus' },
++        h('span', { className: `dshRemoteLitePulse${scheduler.running === undefined ? '' : ' isRunning'}`, 'aria-hidden': true }),
++        h('span', { className: 'dshRemoteLiteCacheText' },
++          scheduler.running !== undefined
++            ? t('cacheRunning', { label: scheduler.running })
++            : scheduler.paused
++              ? t('cachePaused')
++              : scheduler.queued > 0
++                ? t('cacheQueue', { count: scheduler.queued })
++                : t('cacheIdle')),
++        h('span', { className: 'dshRemoteLiteCacheSummary' }, t('cacheSummary', {
++          sessions: stats.sessions,
++          details: stats.details,
++          models: stats.models,
++        }))),
++      h('div', { className: 'dshRemoteLiteFooterActions' },
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteButton',
++          onClick: () => runtime.toggleCache(),
++        }, scheduler.paused ? t('resumeCache') : t('pauseCache')),
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteButton isPrimary',
++          onClick: () => runtime.cacheNow(),
++        }, t('cacheNow')),
++        h('button', {
++          type: 'button',
++          className: 'dshRemoteLiteButton isDanger',
++          onClick: () => {
++            if (typeof window !== 'undefined' && !window.confirm(t('clearCacheConfirm'))) return
++            runtime.clearCache()
++          },
++        }, t('clearCache'))))
++
++    return h('div', { className: 'dshRemoteLiteRoot' },
++      h('header', { className: 'dshRemoteLiteHeader' },
++        h('div', { className: 'dshRemoteLiteHeaderTop' },
++          h('span', { className: 'dshRemoteLiteTitleIcon' }, h(Icon, { size: 20 })),
++          h('div', { className: 'dshRemoteLiteTitleGroup' },
++            h('div', { className: 'dshRemoteLiteTitleLine' },
++              h('h1', null, t('title')),
++              h('span', { className: `dshRemoteLiteHostChip${remote ? ' isRemote' : ''}${online ? ' isOnline' : ''}` },
++                h('i', { 'aria-hidden': true }),
++                remote ? (status?.target?.name ?? t('remoteHost')) : t('localHost'),
++                h('span', { className: 'dshRemoteLiteHostState' }, online ? t('online') : t('offline')))),
++            h('p', null, t('subtitle'))),
++          h('label', { className: 'dshRemoteLiteSearch' },
++            h('svg', { viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
++              h('circle', { cx: 10.5, cy: 10.5, r: 6.5 }), h('path', { d: 'M15.5 15.5L21 21' })),
++            h('input', {
++              type: 'search',
++              value: state.query,
++              placeholder: t('search'),
++              'aria-label': t('search'),
++              onChange: (event: Event) => runtime.setQuery((event.target as HTMLInputElement).value),
++            })),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteIconButton isHeader',
++            title: t('refresh'),
++            'aria-label': t('refresh'),
++            onClick: () => { void runtime.refresh() },
++          }, h('svg', { viewBox: '0 0 24 24', width: 17, height: 17, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', 'aria-hidden': true },
++            h('path', { d: 'M20 12a8 8 0 1 1-2.34-5.66M20 3v5h-5' }))),
++          h('button', {
++            type: 'button',
++            className: 'dshRemoteLiteIconButton isHeader',
++            title: t('closeLabel'),
++            'aria-label': t('closeLabel'),
++            onClick: () => runtime.close(),
++          }, '×')),
++        h('div', { className: 'dshRemoteLiteTabs', role: 'tablist' },
++          tabButton('workspaces', t('tabsWorkspaces'), workspaces.length),
++          tabButton('sessions', t('tabsSessions'), sessions.length),
++          tabButton('models', t('tabsModels'), modelCount))),
++      body,
++      footer)
++
++  }
++
++  return { Panel, Icon, ToastHost }
++}
++
++function fill(template: string, vars?: Record<string, string | number>): string {
++  if (vars === undefined) return template
++  return template.replace(/\{(\w+)\}/g, (_match, key: string) => String(vars[key] ?? ''))
++}
++
++function workspaceIdOf(sessionId: string, workspaces: readonly LiteWorkspace[]): string | undefined {
++  for (const workspace of workspaces) {
++    if (workspace.sessionIds.includes(sessionId)) return workspace.workspaceId
++  }
++  return undefined
++}
++
++function modelLabel(session: LiteSession, catalog: LiteModelCatalog | undefined): string {
++  const selection = readSelection(session.projectionValues)
++  if (selection === undefined) return ''
++  return findModel(catalog, selection)?.model.name ?? selection.model
++}
++
++function readSelection(projectionValues: Readonly<Record<string, unknown>> | undefined): Selection | undefined {
++  const value = projectionValues?.modelSelection
++  if (typeof value !== 'object' || value === null) return undefined
++  const record = value as { next?: unknown; lastUsed?: unknown }
++  return selectionValue(record.next) ?? selectionValue(record.lastUsed)
++}
++
++function selectionValue(value: unknown): Selection | undefined {
++  if (typeof value !== 'object' || value === null) return undefined
++  const record = value as { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
++  if (typeof record.provider !== 'string' || typeof record.model !== 'string') return undefined
++  return {
++    provider: record.provider,
++    model: record.model,
++    ...(typeof record.reasoningEffort === 'string' ? { reasoningEffort: record.reasoningEffort } : {}),
++  }
++}
++
++function effectiveModel(
++  session: LiteSession,
++  pending: LitePendingModel | undefined,
++  detail: LiteDetail | undefined,
++  catalog: LiteModelCatalog | undefined,
++): Selection | undefined {
++  if (pending?.sessionId === session.id) {
++    return {
++      provider: pending.provider,
++      model: pending.model,
++      ...(pending.reasoningEffort === undefined ? {} : { reasoningEffort: pending.reasoningEffort }),
++    }
++  }
++  return readSelection(detail?.projectionValues) ?? readSelection(session.projectionValues) ?? catalog?.default
++}
++
++function findModel(catalog: LiteModelCatalog | undefined, selection: Selection | undefined): {
++  group: LiteModelCatalog['groups'][number]
++  model: LiteModelCatalog['groups'][number]['models'][number]
++} | undefined {
++  if (catalog === undefined || selection === undefined) return undefined
++  for (const group of catalog.groups) {
++    if (group.id !== selection.provider) continue
++    const model = group.models.find(candidate => candidate.id === selection.model)
++    if (model !== undefined) return { group, model }
++  }
++  return undefined
++}
++
++export const LITE_CSS = `
++.dshRemoteLiteRoot{--rl-bg:var(--dsw-alias-bg-base,#fff);--rl-layer1:var(--dsw-alias-bg-layer-1,#fff);--rl-layer2:var(--dsw-alias-bg-layer-2,#f7f7f8);--rl-layer3:var(--dsw-alias-bg-layer-3,#f0f1f3);--rl-border:var(--dsw-alias-border-l2,rgba(0,0,0,.09));--rl-border-soft:var(--dsw-alias-border-l3,rgba(0,0,0,.055));--rl-text:var(--dsw-alias-label-primary,#1f2329);--rl-secondary:var(--dsw-alias-label-secondary,#646a73);--rl-tertiary:var(--dsw-alias-label-tertiary,#8f959e);--rl-brand:var(--dsw-alias-brand-primary,#4d6bfe);--rl-success:var(--dsw-alias-state-success-primary,#1a9e5c);--rl-warning:var(--dsw-alias-state-warning-primary,#b7791f);--rl-error:var(--dsw-alias-state-error-primary,#d23f3f);--rl-hover:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.045));box-sizing:border-box;display:flex;flex-direction:column;width:100%;height:100%;min-height:0;background:var(--rl-bg);color:var(--rl-text);font-size:13px;line-height:1.5;overflow:hidden}
++.dshRemoteLiteRoot *{box-sizing:border-box}
++.dshRemoteLiteHeader{flex:0 0 auto;padding:16px 20px 0;background:linear-gradient(180deg,color-mix(in srgb,var(--rl-layer2) 80%,transparent),transparent);border-bottom:1px solid var(--rl-border-soft)}
++.dshRemoteLiteHeaderTop{display:flex;align-items:center;gap:12px;min-width:0}
++.dshRemoteLiteTitleIcon{flex:0 0 auto;display:grid;place-items:center;width:32px;height:32px;border-radius:9px;background:color-mix(in srgb,var(--rl-brand) 12%,transparent);color:var(--rl-brand)}
++.dshRemoteLiteTitleGroup{min-width:0;flex:1 1 auto}
++.dshRemoteLiteTitleLine{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
++.dshRemoteLiteTitleLine h1{margin:0;font-size:16px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
++.dshRemoteLiteTitleGroup p{margin:2px 0 0;color:var(--rl-secondary);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteHostChip{display:inline-flex;align-items:center;gap:6px;max-width:260px;padding:2px 8px;border:1px solid var(--rl-border);border-radius:999px;background:var(--rl-layer1);color:var(--rl-secondary);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteHostChip i{width:6px;height:6px;flex:0 0 auto;border-radius:50%;background:var(--rl-tertiary)}
++.dshRemoteLiteHostChip.isOnline i{background:var(--rl-success);box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-success) 14%,transparent)}
++.dshRemoteLiteHostChip.isRemote{border-color:color-mix(in srgb,var(--rl-brand) 26%,transparent);color:var(--rl-text)}
++.dshRemoteLiteHostState{color:var(--rl-tertiary);font-size:10px}
++.dshRemoteLiteSearch{flex:0 1 330px;min-width:150px;display:flex;align-items:center;gap:7px;height:32px;padding:0 10px;border:1px solid var(--rl-border);border-radius:9px;background:var(--rl-layer1);color:var(--rl-tertiary);transition:border-color .12s ease,box-shadow .12s ease}
++.dshRemoteLiteSearch:focus-within{border-color:color-mix(in srgb,var(--rl-brand) 55%,var(--rl-border));box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 12%,transparent)}
++.dshRemoteLiteSearch input{flex:1 1 auto;min-width:0;border:0;outline:0;background:transparent;color:var(--rl-text);font:inherit;font-size:12px}
++.dshRemoteLiteSearch input::placeholder{color:var(--rl-tertiary)}
++.dshRemoteLiteSearch.isSmall{flex:0 1 230px;height:28px;padding:0 8px}
++.dshRemoteLiteIconButton{display:inline-grid;place-items:center;flex:0 0 auto;width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--rl-secondary);font:inherit;font-size:18px;line-height:1;cursor:pointer;transition:background .12s,color .12s,transform .08s}
++.dshRemoteLiteIconButton:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteIconButton:active{transform:scale(.94)}
++.dshRemoteLiteIconButton.isHeader{width:32px;height:32px;border-color:var(--rl-border);background:var(--rl-layer1)}
++.dshRemoteLiteTabs{display:flex;gap:4px;margin-top:14px}
++.dshRemoteLiteTab{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 12px;border:0;border-bottom:2px solid transparent;border-radius:8px 8px 0 0;background:transparent;color:var(--rl-secondary);font:inherit;font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,color .12s}
++.dshRemoteLiteTab:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteTab.isActive{color:var(--rl-text);border-bottom-color:var(--rl-brand)}
++.dshRemoteLiteTabCount{display:inline-grid;place-items:center;min-width:19px;height:17px;padding:0 5px;border-radius:999px;background:var(--rl-layer3);color:var(--rl-secondary);font-size:10px;font-weight:600}
++.dshRemoteLiteBody{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:226px minmax(0,1fr) 322px;background:var(--rl-bg)}
++.dshRemoteLiteRail{min-width:0;overflow:auto;padding:10px 8px;border-right:1px solid var(--rl-border-soft)}
++.dshRemoteLiteRailItem{display:flex;align-items:center;gap:8px;width:100%;min-height:38px;padding:7px 8px;border:0;border-radius:8px;background:transparent;color:var(--rl-secondary);font:inherit;text-align:left;cursor:pointer;transition:background .12s,color .12s}
++.dshRemoteLiteRailItem:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteRailItem.isSelected{background:color-mix(in srgb,var(--rl-brand) 10%,transparent);color:var(--rl-text)}
++.dshRemoteLiteRailGlyph{flex:0 0 auto;width:18px;text-align:center;color:var(--rl-tertiary);font-size:13px}
++.dshRemoteLiteRailItem.isSelected .dshRemoteLiteRailGlyph{color:var(--rl-brand)}
++.dshRemoteLiteRailText{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
++.dshRemoteLiteRailCount{flex:0 0 auto;color:var(--rl-tertiary);font-size:10px;font-variant-numeric:tabular-nums}
++.dshRemoteLiteRailEmpty{margin:12px 8px;color:var(--rl-tertiary);font-size:11px;line-height:1.5}
++.dshRemoteLiteMain{min-width:0;overflow:auto;padding:16px 18px 22px;scrollbar-gutter:stable}
++.dshRemoteLiteSection{display:flex;flex-direction:column;gap:12px;min-height:100%}
++.dshRemoteLiteSectionHeading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
++.dshRemoteLiteSectionHeading h2{margin:0;font-size:14px;font-weight:650}
++.dshRemoteLiteSectionHeading span{color:var(--rl-tertiary);font-size:11px}.dshRemoteLiteSectionHint{color:var(--rl-tertiary);font-size:11px}
++.dshRemoteLiteCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
++.dshRemoteLiteCard{display:flex;flex-direction:column;min-width:0;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1);overflow:hidden;transition:border-color .12s,box-shadow .12s,transform .12s}
++.dshRemoteLiteCard:hover{border-color:color-mix(in srgb,var(--rl-brand) 25%,var(--rl-border));box-shadow:0 4px 14px color-mix(in srgb,#000 6%,transparent)}
++.dshRemoteLiteCard.isSelected{border-color:color-mix(in srgb,var(--rl-brand) 45%,var(--rl-border));box-shadow:inset 3px 0 0 var(--rl-brand)}
++.dshRemoteLiteCardMain{flex:1 1 auto;display:flex;flex-direction:column;gap:5px;min-width:0;padding:13px 14px 10px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
++.dshRemoteLiteCardTitle{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteCardPath{color:var(--rl-tertiary);font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteCardMeta{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--rl-secondary);font-size:11px;margin-top:3px}
++.dshRemoteLiteCardActions{display:flex;align-items:center;gap:5px;padding:8px 10px;border-top:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 55%,transparent)}
++.dshRemoteLiteSmallButton{display:inline-flex;align-items:center;justify-content:center;min-height:26px;padding:0 9px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:11px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background .12s,color .12s,border-color .12s,transform .08s}
++.dshRemoteLiteSmallButton:hover{border-color:color-mix(in srgb,var(--rl-brand) 30%,var(--rl-border));background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteSmallButton:active{transform:scale(.97)}
++.dshRemoteLiteSmallButton.isPrimary{border-color:transparent;background:var(--rl-brand);color:#fff}
++.dshRemoteLiteSmallButton.isPrimary:hover{filter:brightness(1.06);color:#fff}
++.dshRemoteLiteRows{display:flex;flex-direction:column;gap:4px}
++.dshRemoteLiteRow{display:grid;grid-template-columns:14px minmax(0,1fr) auto;align-items:center;gap:10px;min-width:0;padding:10px 12px;border:1px solid transparent;border-radius:10px;background:var(--rl-layer1);cursor:pointer;transition:background .12s,border-color .12s,transform .08s}
++.dshRemoteLiteRow:hover{border-color:var(--rl-border);background:color-mix(in srgb,var(--rl-layer2) 55%,var(--rl-layer1))}
++.dshRemoteLiteRow.isSelected{border-color:color-mix(in srgb,var(--rl-brand) 38%,var(--rl-border));background:color-mix(in srgb,var(--rl-brand) 7%,var(--rl-layer1));box-shadow:inset 3px 0 0 var(--rl-brand)}
++.dshRemoteLiteRow:active{transform:scale(.997)}
++.dshRemoteLiteRow:focus-visible{outline:2px solid var(--rl-brand);outline-offset:1px}
++.dshRemoteLiteDot{width:8px;height:8px;justify-self:center;border-radius:50%;background:var(--rl-tertiary);opacity:.55}
++.dshRemoteLiteDot.isRunning{background:var(--rl-brand);opacity:1;box-shadow:0 0 0 3px color-mix(in srgb,var(--rl-brand) 15%,transparent)}
++.dshRemoteLiteDot.isBlank{border:1.5px solid var(--rl-tertiary);background:transparent}
++.dshRemoteLiteRowMain{min-width:0;display:flex;flex-direction:column;gap:3px}
++.dshRemoteLiteRowTitleLine{display:flex;align-items:center;gap:7px;min-width:0}
++.dshRemoteLiteRowTitle{min-width:0;font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteRowMeta{display:flex;align-items:center;gap:4px 12px;min-width:0;color:var(--rl-tertiary);font-size:11px;white-space:nowrap;overflow:hidden}
++.dshRemoteLiteRowMeta.isWrapped{flex-wrap:wrap;white-space:normal;margin:6px 0}
++.dshRemoteLiteMetaItem{display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteMetaLabel{color:var(--rl-tertiary);opacity:.72}
++.dshRemoteLiteRowActions{display:flex;align-items:center;gap:4px;opacity:.65;transition:opacity .12s}
++.dshRemoteLiteRow:hover .dshRemoteLiteRowActions,.dshRemoteLiteRow.isSelected .dshRemoteLiteRowActions{opacity:1}
++.dshRemoteLiteBadge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--rl-layer3);color:var(--rl-secondary);font-size:10px;font-weight:500;white-space:nowrap}
++.dshRemoteLiteBadge.isAccent{background:color-mix(in srgb,var(--rl-brand) 12%,transparent);color:var(--rl-brand)}
++.dshRemoteLiteAside{min-width:0;overflow:auto;padding:14px;border-left:1px solid var(--rl-border-soft);background:color-mix(in srgb,var(--rl-layer2) 38%,var(--rl-bg))}.dshRemoteLiteAside.isIdle{display:block}
++.dshRemoteLiteAsideCard{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1)}
++.dshRemoteLiteAsideCard h3{margin:0;font-size:13px;font-weight:650}
++.dshRemoteLiteAsideHeading{display:flex;align-items:center;justify-content:space-between;gap:8px}
++.dshRemoteLiteCacheChip{padding:2px 7px;border-radius:999px;background:var(--rl-layer3);color:var(--rl-tertiary);font-size:10px;font-weight:500;white-space:nowrap}
++.dshRemoteLiteCacheChip.isCached{background:color-mix(in srgb,var(--rl-success) 12%,transparent);color:var(--rl-success)}
++.dshRemoteLiteDetailTitle{font-size:15px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}
++.dshRemoteLiteFacts{display:flex;flex-direction:column;gap:0;margin:2px 0 0}
++.dshRemoteLiteFacts>div{display:grid;grid-template-columns:72px minmax(0,1fr);gap:10px;padding:7px 0;border-top:1px solid var(--rl-border-soft)}
++.dshRemoteLiteFacts dt{color:var(--rl-tertiary);font-size:11px}
++.dshRemoteLiteFacts dd{margin:0;min-width:0;font-size:12px;overflow-wrap:anywhere;text-align:right}
++.dshRemoteLiteFacts dd.isMono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
++.dshRemoteLiteAsideActions{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
++.dshRemoteLiteButton{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:0 11px;border:1px solid var(--rl-border);border-radius:8px;background:var(--rl-layer1);color:var(--rl-secondary);font:inherit;font-size:12px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background .12s,color .12s,border-color .12s,transform .08s}
++.dshRemoteLiteButton:hover{border-color:color-mix(in srgb,var(--rl-brand) 30%,var(--rl-border));background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteButton:active{transform:scale(.97)}
++.dshRemoteLiteButton.isPrimary{border-color:transparent;background:var(--rl-brand);color:#fff}
++.dshRemoteLiteButton.isPrimary:hover{filter:brightness(1.06);color:#fff}
++.dshRemoteLiteButton.isDanger{color:var(--rl-error);border-color:color-mix(in srgb,var(--rl-error) 22%,var(--rl-border))}
++.dshRemoteLiteButton.isDanger:hover{background:color-mix(in srgb,var(--rl-error) 8%,transparent);border-color:color-mix(in srgb,var(--rl-error) 38%,var(--rl-border));color:var(--rl-error)}
++.dshRemoteLiteFileStats{margin-top:2px;padding-top:9px;border-top:1px solid var(--rl-border-soft);color:var(--rl-secondary);font-size:11px}
++.dshRemoteLiteFileStats p{margin:4px 0 0;color:var(--rl-tertiary);font-size:11px;line-height:1.5}
++.dshRemoteLiteNotice{margin:0;padding:9px 10px;border-radius:8px;background:color-mix(in srgb,var(--rl-warning) 9%,transparent);color:color-mix(in srgb,var(--rl-warning) 70%,var(--rl-text));font-size:11px;line-height:1.5}
++.dshRemoteLiteMuted{margin:0;color:var(--rl-tertiary);font-size:11px;line-height:1.5}
++.dshRemoteLiteEmpty{display:flex;align-items:center;justify-content:center;min-height:160px;padding:24px;border:1px dashed var(--rl-border);border-radius:12px;color:var(--rl-tertiary);font-size:12px;text-align:center}
++.dshRemoteLiteFooter{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:9px 16px;border-top:1px solid var(--rl-border-soft);background:var(--rl-layer1)}
++.dshRemoteLiteCacheStatus{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 280px;flex-wrap:wrap}
++.dshRemoteLitePulse{width:7px;height:7px;flex:0 0 auto;border-radius:50%;background:var(--rl-success);opacity:.8}
++.dshRemoteLitePulse.isRunning{background:var(--rl-brand);animation:dshRemoteLitePulse 1.1s ease-in-out infinite}
++.dshRemoteLiteCacheText{color:var(--rl-secondary);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteCacheSummary{color:var(--rl-tertiary);font-size:11px;white-space:nowrap}
++.dshRemoteLiteFooterActions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
++.dshRemoteLiteModelHeader{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
++.dshRemoteLiteSelectedModel{color:var(--rl-secondary);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteInlineLoading{color:var(--rl-brand);font-size:11px}
++.dshRemoteLiteModelGroups{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
++.dshRemoteLiteModelGroup{min-width:0;border:1px solid var(--rl-border);border-radius:12px;background:var(--rl-layer1);padding:12px}
++.dshRemoteLiteModelGroup h3{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 7px;font-size:12px;font-weight:650}
++.dshRemoteLiteModelRow{display:flex;align-items:flex-start;gap:7px;width:100%;min-height:36px;padding:7px 6px;border:0;border-radius:7px;background:transparent;color:var(--rl-secondary);font:inherit;text-align:left;cursor:pointer;transition:background .12s,color .12s}
++.dshRemoteLiteModelRow:hover{background:var(--rl-hover);color:var(--rl-text)}
++.dshRemoteLiteModelRow.isSelected{background:color-mix(in srgb,var(--rl-brand) 9%,transparent);color:var(--rl-text)}
++.dshRemoteLiteModelRow:disabled{cursor:progress;opacity:.8}
++.dshRemoteLiteModelRow.isReadonly{cursor:default}
++.dshRemoteLiteModelRow.isReadonly:hover{background:transparent;color:var(--rl-secondary)}
++.dshRemoteLiteCheck{flex:0 0 auto;width:15px;height:20px;text-align:center;color:var(--rl-brand);font-weight:700;font-size:12px}
++.dshRemoteLiteModelBody{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:1px}
++.dshRemoteLiteModelName{font-size:12px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteModelMeta{display:flex;align-items:center;gap:6px;min-width:0;color:var(--rl-tertiary);font-size:10px}
++.dshRemoteLiteModelId{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.dshRemoteLiteModelDescription{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.8}
++.dshRemoteLiteSpinner{flex:0 0 auto;width:12px;height:12px;margin-top:4px;border:1.5px solid color-mix(in srgb,var(--rl-brand) 25%,transparent);border-top-color:var(--rl-brand);border-radius:50%;animation:dshRemoteLiteSpin .7s linear infinite}
++.dshRemoteLiteEffort{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--rl-secondary)}
++.dshRemoteLiteEffortLabel{color:var(--rl-tertiary)}
++.dshRemoteLiteEffort select{min-height:26px;padding:0 22px 0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
++.dshRemoteLiteFailures{border-top:1px solid var(--rl-border-soft);padding-top:8px;color:var(--rl-secondary);font-size:11px}
++.dshRemoteLiteFailures summary{cursor:pointer;color:var(--rl-warning)}
++.dshRemoteLiteFailures p{margin:5px 0 0;overflow-wrap:anywhere}
++.dshRemoteLiteToasts{position:fixed;z-index:2147483001;left:50%;bottom:26px;transform:translateX(-50%);display:flex;flex-direction:column-reverse;gap:7px;max-width:min(520px,calc(100vw - 32px));pointer-events:none}
++.dshRemoteLiteToast{pointer-events:auto;display:flex;align-items:center;gap:8px;max-width:100%;padding:9px 13px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.12));border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1f2329);box-shadow:0 8px 28px rgba(0,0,0,.16);font-size:12px;line-height:1.45;overflow-wrap:anywhere;animation:dshRemoteLiteToastIn .16s ease-out}
++.dshRemoteLiteToast.is-success{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1a9e5c) 32%,transparent)}
++.dshRemoteLiteToast.is-error{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d23f3f) 36%,transparent);color:var(--dsw-alias-state-error-primary,#d23f3f)}
++@keyframes dshRemoteLiteSpin{to{transform:rotate(360deg)}}
++@keyframes dshRemoteLitePulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
++@keyframes dshRemoteLiteToastIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
++@media(max-width:1120px){.dshRemoteLiteBody{grid-template-columns:198px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteAside{display:block;grid-column:1/-1;max-height:36vh;border-left:0;border-top:1px solid var(--rl-border-soft)}.dshRemoteLiteAsideCard{border-radius:10px}.dshRemoteLiteSearch{flex-basis:240px}}
++@media(max-width:780px){.dshRemoteLiteHeader{padding:12px 14px 0}.dshRemoteLiteTitleGroup p{display:none}.dshRemoteLiteSearch{order:3;flex-basis:100%;min-width:0}.dshRemoteLiteHeaderTop{flex-wrap:wrap}.dshRemoteLiteBody{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.dshRemoteLiteRail{display:none}.dshRemoteLiteMain{padding:12px}.dshRemoteLiteAside{grid-column:1;max-height:44vh}.dshRemoteLiteAside.isIdle{display:none}.dshRemoteLiteRow{grid-template-columns:12px minmax(0,1fr)}.dshRemoteLiteRowActions{display:none}.dshRemoteLiteFooter{padding:8px 12px}.dshRemoteLiteCacheSummary{display:none}.dshRemoteLiteMobileWorkspace{display:inline-flex!important}.dshRemoteLiteSectionHint{display:none}}
++.dshRemoteLiteMobileWorkspace{display:none;height:28px;max-width:180px;padding:0 8px;border:1px solid var(--rl-border);border-radius:7px;background:var(--rl-layer1);color:var(--rl-text);font:inherit;font-size:11px}
++@media(prefers-reduced-motion:reduce){.dshRemoteLiteRoot *{animation:none!important;transition:none!important}}
++`
++
++export function installLiteStyles(clientModuleId: string): () => void {
++  const style = document.createElement('style')
++  style.dataset.plugin = clientModuleId
++  style.dataset.pluginCss = 'dsh-remote-lite'
++  style.textContent = LITE_CSS
++  document.head.append(style)
++  return () => style.remove()
++}
+diff --git a/packages/plugin/src/client/lite/cache.ts b/packages/plugin/src/client/lite/cache.ts
+new file mode 100644
+index 0000000..2d1f167
+--- /dev/null
++++ b/packages/plugin/src/client/lite/cache.ts
+@@ -0,0 +1,555 @@
++/**
++ * Local, offline-first storage for the Remote Lite page.
++ *
++ * The DSH web client already holds authoritative in-memory snapshots, but a
++ * remote connection can take seconds to answer after a reload. This module
++ * mirrors the small metadata a user navigates by (workspaces, session rows and
++ * the model catalog) in `localStorage` so the page can paint before any
++ * network round trip, keeps the larger per-session projection values in
++ * IndexedDB, and exposes a revision source so React can re-read it cheaply.
++ *
++ * Nothing here talks to the Host. Transport and prefetch policy live in
++ * `index.ts`; this file only validates, stores and merges plain JSON.
++ */
++
++export type LiteLang = 'zh' | 'en'
++
++export interface RemoteTargetLike {
++  readonly deviceId?: string
++  readonly name?: string
++}
++
++export interface RemoteStatusLike {
++  readonly mode?: string
++  readonly connected?: boolean
++  readonly target?: RemoteTargetLike
++  readonly transport?: string
++}
++
++export interface LiteWorkspace {
++  readonly workspaceId: string
++  readonly path: string
++  readonly title: string
++  readonly sessionIds: readonly string[]
++  readonly createdAt: string
++  readonly updatedAt: string
++}
++
++export interface LiteSession {
++  readonly id: string
++  readonly title?: string
++  readonly displayTitle: string
++  readonly cwd?: string
++  readonly parentId?: string
++  readonly origin?: string
++  readonly updatedAt: number
++  readonly running: boolean
++  readonly blank: boolean
++  readonly formatStatus?: string
++  /** Partial `SessionProjectionSummaryValues`; small JSON values only. */
++  readonly projectionValues?: Readonly<Record<string, unknown>>
++}
++
++export interface LiteDetail {
++  readonly sessionId: string
++  readonly projectionValues?: Readonly<Record<string, unknown>>
++  readonly fetchedAt: number
++}
++
++export interface LiteModelCatalog {
++  readonly default: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
++  readonly routableProviders: readonly string[]
++  readonly groups: readonly {
++    readonly id: string
++    readonly name: string
++    readonly models: readonly {
++      readonly id: string
++      readonly name: string
++      readonly description?: string
++      readonly badge?: string
++      readonly reasoning?: {
++        readonly efforts: readonly { readonly id: string; readonly name: string; readonly description?: string }[]
++        readonly defaultEffort?: string
++      }
++    }[]
++  }[]
++  readonly failures: readonly { readonly id: string; readonly name: string; readonly message: string }[]
++}
++
++export interface LiteIndex {
++  version: 1
++  hostKey: string
++  savedAt: number
++  workspaces: readonly LiteWorkspace[]
++  sessions: readonly LiteSession[]
++  archivedSessionIds: readonly string[]
++  pinnedSessionIds: readonly string[]
++  models?: LiteModelCatalog
++  modelsFetchedAt?: number
++  /** Session ids whose full projection values are known to be in IndexedDB. */
++  detailIds?: readonly string[]
++  workspaceState?: 'idle' | 'loading' | 'error'
++  sessionState?: 'idle' | 'loading' | 'error'
++}
++
++export interface LiteCacheStats {
++  readonly workspaces: number
++  readonly sessions: number
++  readonly details: number
++  readonly models: number
++  readonly savedAt: number
++  readonly archived: number
++  readonly pinned: number
++}
++
++const INDEX_VERSION = 1
++const STORAGE_PREFIX = 'dsh-remote-lite:v1:index:'
++const DB_NAME = 'dsh-remote-lite'
++const DB_VERSION = 1
++const DETAIL_STORE = 'details'
++const INDEX_STORE = 'indexes'
++const FILE_STORE = 'files'
++/** Keep the synchronous mirror small enough for a 5 MiB origin quota. */
++const SYNC_SESSION_LIMIT = 700
++const SYNC_PROJECTION_LIMIT = 24 * 1024
++
++export function emptyIndex(hostKey: string): LiteIndex {
++  return {
++    version: INDEX_VERSION,
++    hostKey,
++    savedAt: 0,
++    workspaces: [],
++    sessions: [],
++    archivedSessionIds: [],
++    pinnedSessionIds: [],
++    detailIds: [],
++  }
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
++
++function stringValue(value: unknown, fallback = ''): string {
++  return typeof value === 'string' ? value : fallback
++}
++
++function numberValue(value: unknown, fallback = 0): number {
++  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
++}
++
++function stringArray(value: unknown): string[] {
++  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
++}
++
++export function normalizeWorkspace(value: unknown): LiteWorkspace | undefined {
++  if (!isRecord(value) || typeof value.workspaceId !== 'string' || typeof value.path !== 'string') return undefined
++  return {
++    workspaceId: value.workspaceId,
++    path: value.path,
++    title: stringValue(value.title, value.path),
++    sessionIds: stringArray(value.sessionIds),
++    createdAt: stringValue(value.createdAt),
++    updatedAt: stringValue(value.updatedAt),
++  }
++}
++
++export function normalizeSession(value: unknown): LiteSession | undefined {
++  if (!isRecord(value) || typeof value.id !== 'string') return undefined
++  const projections = isRecord(value.projectionValues)
++    ? compactProjectionValues(value.projectionValues)
++    : undefined
++  return {
++    id: value.id,
++    ...(typeof value.title === 'string' && value.title !== '' ? { title: value.title } : {}),
++    displayTitle: stringValue(value.displayTitle, value.id),
++    ...(typeof value.cwd === 'string' ? { cwd: value.cwd } : {}),
++    ...(typeof value.parentId === 'string' ? { parentId: value.parentId } : {}),
++    ...(typeof value.origin === 'string' ? { origin: value.origin } : {}),
++    updatedAt: numberValue(value.updatedAt),
++    running: value.running === true,
++    blank: value.blank === true,
++    ...(typeof value.formatStatus === 'string' ? { formatStatus: value.formatStatus } : {}),
++    ...(projections === undefined ? {} : { projectionValues: projections }),
++  }
++}
++
++/** Strip values that can grow with a conversation; the sync mirror is metadata only. */
++function compactProjectionValues(values: Readonly<Record<string, unknown>>): Record<string, unknown> | undefined {
++  const kept: Record<string, unknown> = {}
++  for (const [key, value] of Object.entries(values)) {
++    if (value === null || typeof value === 'boolean' || typeof value === 'number') {
++      kept[key] = value
++      continue
++    }
++    if (typeof value === 'string') {
++      if (value.length <= 2000) kept[key] = value
++      continue
++    }
++    try {
++      const encoded = JSON.stringify(value)
++      if (encoded.length <= SYNC_PROJECTION_LIMIT) kept[key] = JSON.parse(encoded) as unknown
++    } catch {
++      // Non-JSON projection values are display-only; skip rather than risk the cache.
++    }
++  }
++  return Object.keys(kept).length === 0 ? undefined : kept
++}
++
++export function normalizeIndex(value: unknown, hostKey: string): LiteIndex {
++  if (!isRecord(value)) return emptyIndex(hostKey)
++  const workspaces = Array.isArray(value.workspaces)
++    ? value.workspaces.map(normalizeWorkspace).filter((item): item is LiteWorkspace => item !== undefined)
++    : []
++  const sessions = Array.isArray(value.sessions)
++    ? value.sessions.map(normalizeSession).filter((item): item is LiteSession => item !== undefined)
++    : []
++  return {
++    version: INDEX_VERSION,
++    hostKey,
++    savedAt: numberValue(value.savedAt),
++    workspaces,
++    sessions,
++    archivedSessionIds: stringArray(value.archivedSessionIds),
++    pinnedSessionIds: stringArray(value.pinnedSessionIds),
++    ...(isRecord(value.models) ? { models: value.models as unknown as LiteModelCatalog } : {}),
++    ...(typeof value.modelsFetchedAt === 'number' ? { modelsFetchedAt: value.modelsFetchedAt } : {}),
++    detailIds: stringArray(value.detailIds),
++    ...(value.workspaceState === 'idle' || value.workspaceState === 'loading' || value.workspaceState === 'error'
++      ? { workspaceState: value.workspaceState } : {}),
++    ...(value.sessionState === 'idle' || value.sessionState === 'loading' || value.sessionState === 'error'
++      ? { sessionState: value.sessionState } : {}),
++  }
++}
++
++/** Tiny observable used by the page and the prefetcher. */
++export class LiteEmitter<T> {
++  private readonly listeners = new Set<() => void>()
++
++  get size(): number { return this.listeners.size }
++
++  subscribe = (listener: () => void): (() => void) => {
++    this.listeners.add(listener)
++    return () => { this.listeners.delete(listener) }
++  }
++
++  emit(): void {
++    for (const listener of [...this.listeners]) {
++      try { listener() } catch { /* a broken renderer must not stop cache maintenance */ }
++    }
++  }
++}
++
++export function openLiteDatabase(): Promise<IDBDatabase | undefined> {
++  if (typeof indexedDB === 'undefined') return Promise.resolve(undefined)
++  return new Promise(resolve => {
++    let request: IDBOpenDBRequest
++    try {
++      request = indexedDB.open(DB_NAME, DB_VERSION)
++    } catch {
++      resolve(undefined)
++      return
++    }
++    request.onupgradeneeded = () => {
++      const db = request.result
++      if (!db.objectStoreNames.contains(INDEX_STORE)) db.createObjectStore(INDEX_STORE)
++      if (!db.objectStoreNames.contains(DETAIL_STORE)) db.createObjectStore(DETAIL_STORE)
++      if (!db.objectStoreNames.contains(FILE_STORE)) db.createObjectStore(FILE_STORE)
++    }
++    request.onsuccess = () => resolve(request.result)
++    request.onerror = () => resolve(undefined)
++    request.onblocked = () => resolve(undefined)
++  })
++}
++
++export function liteIdbGet<T>(db: IDBDatabase | undefined, store: string, key: string): Promise<T | undefined> {
++  if (db === undefined) return Promise.resolve(undefined)
++  return new Promise(resolve => {
++    try {
++      const request = db.transaction(store, 'readonly').objectStore(store).get(key)
++      request.onsuccess = () => resolve(request.result as T | undefined)
++      request.onerror = () => resolve(undefined)
++    } catch { resolve(undefined) }
++  })
++}
++
++export function liteIdbPut(db: IDBDatabase | undefined, store: string, key: string, value: unknown): Promise<void> {
++  if (db === undefined) return Promise.resolve()
++  return new Promise(resolve => {
++    try {
++      const request = db.transaction(store, 'readwrite').objectStore(store).put(value, key)
++      request.onsuccess = () => resolve()
++      request.onerror = () => resolve()
++    } catch { resolve() }
++  })
++}
++
++export function liteIdbDelete(db: IDBDatabase | undefined, store: string, key: string): Promise<void> {
++  if (db === undefined) return Promise.resolve()
++  return new Promise(resolve => {
++    try {
++      const request = db.transaction(store, 'readwrite').objectStore(store).delete(key)
++      request.onsuccess = () => resolve()
++      request.onerror = () => resolve()
++    } catch { resolve() }
++  })
++}
++
++/**
++ * Cache owner. One instance lives for the client plugin; host keys keep a
++ * local session list apart from every paired remote Host.
++ */
++export class LiteCache {
++  readonly revision = new LiteEmitter<void>()
++  private readonly indexes = new Map<string, LiteIndex>()
++  private readonly details = new Map<string, LiteDetail>()
++  private readonly writeTimers = new Map<string, ReturnType<typeof setTimeout>>()
++  private db: Promise<IDBDatabase | undefined> | undefined
++
++  constructor(private readonly storage: Storage | undefined = safeLocalStorage()) {}
++
++  private database(): Promise<IDBDatabase | undefined> {
++    this.db ??= openLiteDatabase()
++    return this.db
++  }
++
++  /** Synchronous mirror; safe to call during the first render. */
++  read(hostKey: string): LiteIndex {
++    const existing = this.indexes.get(hostKey)
++    if (existing !== undefined) return existing
++    let parsed: unknown
++    try {
++      const raw = this.storage?.getItem(STORAGE_PREFIX + hostKey)
++      parsed = raw === null || raw === undefined ? undefined : JSON.parse(raw)
++    } catch {
++      parsed = undefined
++    }
++    const index = normalizeIndex(parsed, hostKey)
++    this.indexes.set(hostKey, index)
++    return index
++  }
++
++  /** Merge the IndexedDB copy when it is newer than the synchronous mirror. */
++  async hydrate(hostKey: string): Promise<void> {
++    const db = await this.database()
++    const stored = await liteIdbGet<unknown>(db, INDEX_STORE, hostKey)
++    if (stored === undefined) return
++    const normalized = normalizeIndex(stored, hostKey)
++    const current = this.read(hostKey)
++    if (normalized.savedAt > current.savedAt) {
++      this.indexes.set(hostKey, normalized)
++      this.revision.emit()
++    }
++  }
++
++  /** Merge authoritative live snapshots without dropping richer cached details. */
++  setLive(
++    hostKey: string,
++    input: {
++      workspaces?: readonly unknown[]
++      workspaceState?: LiteIndex['workspaceState']
++      sessions?: readonly unknown[]
++      sessionState?: LiteIndex['sessionState']
++      archivedSessionIds?: readonly string[]
++      pinnedSessionIds?: readonly string[]
++    },
++  ): void {
++    const current = this.read(hostKey)
++    const workspaces = input.workspaces === undefined
++      ? current.workspaces
++      : limitWorkspaces(input.workspaces.map(normalizeWorkspace).filter((item): item is LiteWorkspace => item !== undefined))
++    const sessions = input.sessions === undefined
++      ? current.sessions
++      : limitSessions(input.sessions.map(normalizeSession).filter((item): item is LiteSession => item !== undefined))
++    const next: LiteIndex = {
++      ...current,
++      savedAt: Date.now(),
++      workspaces,
++      sessions,
++      archivedSessionIds: input.archivedSessionIds ?? current.archivedSessionIds,
++      pinnedSessionIds: input.pinnedSessionIds ?? current.pinnedSessionIds,
++      ...(input.workspaceState === undefined ? {} : { workspaceState: input.workspaceState }),
++      ...(input.sessionState === undefined ? {} : { sessionState: input.sessionState }),
++    }
++    const changed = next.savedAt !== current.savedAt
++      || next.workspaces !== current.workspaces
++      || next.sessions !== current.sessions
++      || next.archivedSessionIds !== current.archivedSessionIds
++      || next.pinnedSessionIds !== current.pinnedSessionIds
++      || next.workspaceState !== current.workspaceState
++      || next.sessionState !== current.sessionState
++    this.indexes.set(hostKey, next)
++    if (changed) {
++      this.revision.emit()
++      this.scheduleWrite(hostKey)
++    }
++  }
++
++  setModels(hostKey: string, models: LiteModelCatalog): void {
++    const current = this.read(hostKey)
++    this.indexes.set(hostKey, { ...current, models, modelsFetchedAt: Date.now(), savedAt: Date.now() })
++    this.revision.emit()
++    this.scheduleWrite(hostKey)
++  }
++
++  mergeDetail(hostKey: string, detail: LiteDetail): void {
++    this.details.set(detailKey(hostKey, detail.sessionId), detail)
++    const current = this.read(hostKey)
++    if (current.sessions.length > 0) {
++      const sessions = current.sessions.map(session => session.id === detail.sessionId
++        && detail.projectionValues !== undefined
++        ? { ...session, projectionValues: detail.projectionValues }
++        : session)
++      this.indexes.set(hostKey, {
++        ...current,
++        sessions,
++        savedAt: Date.now(),
++        detailIds: current.detailIds?.includes(detail.sessionId)
++          ? current.detailIds
++          : [...(current.detailIds ?? []), detail.sessionId],
++      })
++    } else {
++      this.indexes.set(hostKey, {
++        ...current,
++        savedAt: Date.now(),
++        detailIds: current.detailIds?.includes(detail.sessionId)
++          ? current.detailIds
++          : [...(current.detailIds ?? []), detail.sessionId],
++      })
++    }
++    this.revision.emit()
++    this.scheduleWrite(hostKey)
++    void this.database().then(db => liteIdbPut(db, DETAIL_STORE, detailKey(hostKey, detail.sessionId), detail))
++  }
++
++  async readDetail(hostKey: string, sessionId: string): Promise<LiteDetail | undefined> {
++    const key = detailKey(hostKey, sessionId)
++    const memory = this.details.get(key)
++    if (memory !== undefined) return memory
++    const db = await this.database()
++    const stored = await liteIdbGet<LiteDetail>(db, DETAIL_STORE, key)
++    if (stored === undefined) return undefined
++    this.details.set(key, stored)
++    return stored
++  }
++
++  hasDetail(hostKey: string, sessionId: string): boolean {
++    return this.details.has(detailKey(hostKey, sessionId))
++      || (this.read(hostKey).detailIds?.includes(sessionId) ?? false)
++  }
++
++  /** Memory-only detail peek for first paint; IDB fills in through `readDetail`. */
++  peekDetail(hostKey: string, sessionId: string): LiteDetail | undefined {
++    return this.details.get(detailKey(hostKey, sessionId))
++  }
++
++  stats(hostKey: string): LiteCacheStats {
++    const index = this.read(hostKey)
++    const details = new Set(index.detailIds ?? [])
++    const prefix = `${hostKey}\u0000`
++    for (const key of this.details.keys()) if (key.startsWith(prefix)) details.add(key.slice(prefix.length))
++    return {
++      workspaces: index.workspaces.length,
++      sessions: index.sessions.length,
++      details: details.size,
++      models: index.models?.groups.reduce((count, group) => count + group.models.length, 0) ?? 0,
++      savedAt: index.savedAt,
++      archived: index.archivedSessionIds.length,
++      pinned: index.pinnedSessionIds.length,
++    }
++  }
++
++  clear(hostKey: string): void {
++    this.indexes.set(hostKey, emptyIndex(hostKey))
++    const prefix = `${hostKey}\u0000`
++    for (const key of [...this.details.keys()]) if (key.startsWith(prefix)) this.details.delete(key)
++    try { this.storage?.removeItem(STORAGE_PREFIX + hostKey) } catch { /* storage may be unavailable */ }
++    this.revision.emit()
++    void this.database().then(db => liteIdbDelete(db, INDEX_STORE, hostKey))
++  }
++
++  private scheduleWrite(hostKey: string): void {
++    const existing = this.writeTimers.get(hostKey)
++    if (existing !== undefined) clearTimeout(existing)
++    const timer = setTimeout(() => {
++      this.writeTimers.delete(hostKey)
++      this.flush(hostKey)
++    }, 180)
++    this.writeTimers.set(hostKey, timer)
++  }
++
++  /** Persist now; used by pagehide and by tests. */
++  flush(hostKey: string): void {
++    const index = this.indexes.get(hostKey)
++    if (index === undefined) return
++    const compact = compactIndex(index)
++    try { this.storage?.setItem(STORAGE_PREFIX + hostKey, JSON.stringify(compact)) }
++    catch {
++      // A single oversized origin: drop the cheap-to-refetch projection hints.
++      try {
++        this.storage?.setItem(STORAGE_PREFIX + hostKey, JSON.stringify({
++          ...compact,
++          sessions: compact.sessions.slice(0, 120).map(session => ({ ...session, projectionValues: undefined })),
++        }))
++      } catch { /* localStorage is optional */ }
++    }
++    void this.database().then(db => liteIdbPut(db, INDEX_STORE, hostKey, compact))
++  }
++
++  flushAll(): void {
++    for (const hostKey of this.indexes.keys()) this.flush(hostKey)
++  }
++}
++
++function detailKey(hostKey: string, sessionId: string): string {
++  return `${hostKey}\u0000${sessionId}`
++}
++
++function limitWorkspaces(workspaces: readonly LiteWorkspace[]): readonly LiteWorkspace[] {
++  return workspaces
++}
++
++function limitSessions(sessions: readonly LiteSession[]): readonly LiteSession[] {
++  if (sessions.length <= SYNC_SESSION_LIMIT) return sessions
++  return [...sessions].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SYNC_SESSION_LIMIT)
++}
++
++function compactIndex(index: LiteIndex): LiteIndex {
++  return {
++    ...index,
++    savedAt: Date.now(),
++    sessions: index.sessions.map(session => ({
++      ...session,
++      projectionValues: session.projectionValues === undefined
++        ? undefined
++        : compactProjectionValues(session.projectionValues),
++    })),
++  }
++}
++
++function safeLocalStorage(): Storage | undefined {
++  try {
++    const storage = (globalThis as { localStorage?: Storage }).localStorage
++    if (storage === undefined) return undefined
++    const probe = '__dsh_remote_lite_probe__'
++    storage.setItem(probe, '1')
++    storage.removeItem(probe)
++    return storage
++  } catch {
++    return undefined
++  }
++}
++
++/** Host namespace shared by the cache, prefetcher and file store. */
++export function hostKeyOf(status: RemoteStatusLike | undefined, origin: string): string {
++  if (status?.mode === 'remote' && status.target?.deviceId !== undefined && status.target.deviceId !== '') {
++    return `remote:${status.target.deviceId}`
++  }
++  return `local:${origin}`
++}
++
++/** Model catalog age used to skip unnecessary refreshes. */
++export function modelsAreFresh(index: LiteIndex, maxAgeMs = 10 * 60_000): boolean {
++  return index.models !== undefined && index.modelsFetchedAt !== undefined
++    && Date.now() - index.modelsFetchedAt < maxAgeMs
++}
+diff --git a/packages/plugin/src/client/lite/file-cache.ts b/packages/plugin/src/client/lite/file-cache.ts
+new file mode 100644
+index 0000000..1052e07
+--- /dev/null
++++ b/packages/plugin/src/client/lite/file-cache.ts
+@@ -0,0 +1,276 @@
++/**
++ * Local copies of remote workspace files used by the deliverables menu and
++ * attachment previews. A cached file opens without a round trip; a missing
++ * file is fetched once, stored in IndexedDB and reused across reloads.
++ */
++
++import {
++  liteIdbDelete,
++  liteIdbGet,
++  liteIdbPut,
++  LiteEmitter,
++  openLiteDatabase,
++} from './cache.js'
++
++export interface CachedFile {
++  readonly sessionId: string
++  readonly path: string
++  readonly version: number
++  readonly bytes: number
++  readonly contentType: string
++  readonly data: ArrayBuffer
++  readonly fetchedAt: number
++}
++
++export interface FileCacheStats {
++  readonly files: number
++  readonly bytes: number
++  readonly pending: number
++}
++
++export interface FileCacheRequest {
++  readonly hostKey: string
++  readonly sessionId: string
++  readonly path: string
++  readonly signal?: AbortSignal
++}
++
++interface RemoteBytesLike {
++  readonly data?: unknown
++  readonly version?: unknown
++  readonly bytes?: unknown
++}
++
++const STORE = 'files'
++/** Mirrors the Host preview read cap; larger files stay remote-only. */
++const MAX_FILE_BYTES = 32 * 1024 * 1024
++const MAX_FILES = 240
++const MAX_TOTAL_BYTES = 192 * 1024 * 1024
++
++export function contentTypeOf(path: string): string {
++  const extension = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
++  switch (extension) {
++    case 'png': return 'image/png'
++    case 'jpg':
++    case 'jpeg': return 'image/jpeg'
++    case 'gif': return 'image/gif'
++    case 'webp': return 'image/webp'
++    case 'svg': return 'image/svg+xml'
++    case 'pdf': return 'application/pdf'
++    case 'json': return 'application/json'
++    case 'md':
++    case 'markdown': return 'text/markdown;charset=utf-8'
++    case 'csv': return 'text/csv;charset=utf-8'
++    case 'html':
++    case 'htm': return 'text/html;charset=utf-8'
++    case 'css': return 'text/css;charset=utf-8'
++    case 'js':
++    case 'mjs':
++    case 'cjs':
++    case 'ts':
++    case 'tsx':
++    case 'jsx':
++    case 'py':
++    case 'rs':
++    case 'go':
++    case 'java':
++    case 'c':
++    case 'h':
++    case 'cpp':
++    case 'sh':
++    case 'yaml':
++    case 'yml':
++    case 'toml':
++    case 'xml':
++    case 'txt':
++    case 'log': return 'text/plain;charset=utf-8'
++    default: return 'application/octet-stream'
++  }
++}
++
++export function fileNameOf(path: string): string {
++  const at = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
++  return at === -1 ? path : path.slice(at + 1)
++}
++
++export class LiteFileCache {
++  readonly revision = new LiteEmitter<void>()
++  private readonly memory = new Map<string, CachedFile>()
++  private readonly inflight = new Map<string, Promise<CachedFile>>()
++  private db: Promise<IDBDatabase | undefined> | undefined
++  private evicted = false
++
++  private database(): Promise<IDBDatabase | undefined> {
++    this.db ??= openLiteDatabase()
++    return this.db
++  }
++
++  subscribe = this.revision.subscribe
++
++  stats(): FileCacheStats {
++    let bytes = 0
++    for (const file of this.memory.values()) bytes += file.bytes
++    return { files: this.memory.size, bytes, pending: this.inflight.size }
++  }
++
++  peek(hostKey: string, sessionId: string, path: string): CachedFile | undefined {
++    return this.memory.get(fileKey(hostKey, sessionId, path))
++  }
++
++  async load(hostKey: string, sessionId: string, path: string): Promise<CachedFile | undefined> {
++    const key = fileKey(hostKey, sessionId, path)
++    const memory = this.memory.get(key)
++    if (memory !== undefined) return memory
++    const db = await this.database()
++    const stored = await liteIdbGet<CachedFile>(db, STORE, key)
++    if (stored === undefined) return undefined
++    this.memory.set(key, stored)
++    return stored
++  }
++
++  /**
++   * Return the cached copy, otherwise read it once and persist it. Concurrent
++   * callers share one request; cancellation only aborts the read when every
++   * caller has gone away.
++   */
++  async ensure(
++    hostKey: string,
++    sessionId: string,
++    path: string,
++    remote: () => RemoteFilesLike | undefined,
++    signal?: AbortSignal,
++  ): Promise<CachedFile> {
++    const key = fileKey(hostKey, sessionId, path)
++    const memory = this.memory.get(key)
++    if (memory !== undefined) return memory
++    const stored = await this.load(hostKey, sessionId, path)
++    if (stored !== undefined) return stored
++    const existing = this.inflight.get(key)
++    if (existing !== undefined) return existing
++    const promise = this.fetch(hostKey, sessionId, path, remote, signal).finally(() => {
++      this.inflight.delete(key)
++      this.revision.emit()
++    })
++    this.inflight.set(key, promise)
++    this.revision.emit()
++    return promise
++  }
++
++  /** Remove a cached copy (the UI does not expose this yet, tests use it). */
++  async forget(hostKey: string, sessionId: string, path: string): Promise<void> {
++    const key = fileKey(hostKey, sessionId, path)
++    this.memory.delete(key)
++    this.revision.emit()
++    const db = await this.database()
++    await liteIdbDelete(db, STORE, key)
++  }
++
++  blob(file: CachedFile): Blob {
++    return new Blob([file.data], { type: file.contentType })
++  }
++
++  /** Open a cached copy in a new tab without another remote round trip. */
++  open(file: CachedFile): void {
++    const url = URL.createObjectURL(this.blob(file))
++    const anchor = document.createElement('a')
++    anchor.href = url
++    anchor.target = '_blank'
++    anchor.rel = 'noopener noreferrer'
++    document.body.append(anchor)
++    try { anchor.click() } finally {
++      anchor.remove()
++      setTimeout(() => URL.revokeObjectURL(url), 60_000)
++    }
++  }
++
++  /** Save the cached bytes with the original file name. */
++  download(file: CachedFile): void {
++    const url = URL.createObjectURL(this.blob(file))
++    const anchor = document.createElement('a')
++    anchor.href = url
++    anchor.download = fileNameOf(file.path)
++    document.body.append(anchor)
++    try { anchor.click() } finally {
++      anchor.remove()
++      setTimeout(() => URL.revokeObjectURL(url), 60_000)
++    }
++  }
++
++  private async fetch(
++    hostKey: string,
++    sessionId: string,
++    path: string,
++    remote: () => RemoteFilesLike | undefined,
++    signal?: AbortSignal,
++  ): Promise<CachedFile> {
++    const files = remote()
++    if (files === undefined || typeof files.readBytes !== 'function') {
++      throw new Error('Remote file access is unavailable.')
++    }
++    const result = await files.readBytes(sessionId, path, {}, signal)
++    if (result === undefined || result === null) throw new Error('The Host returned no file data.')
++    if (typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
++      const error = (result as { error?: { message?: unknown; code?: unknown } }).error
++      throw new Error(typeof error?.message === 'string' ? error.message : 'The remote file read failed.')
++    }
++    const value = (typeof result === 'object' && (result as { ok?: unknown }).ok === true
++      ? (result as { value?: unknown }).value
++      : result) as RemoteBytesLike
++    const buffer = toArrayBuffer(value.data)
++    if (buffer === undefined) throw new Error('The Host returned no file bytes.')
++    if (buffer.byteLength > MAX_FILE_BYTES) throw new Error('The file exceeds the 32 MiB local cache limit.')
++    const file: CachedFile = {
++      sessionId,
++      path,
++      version: typeof value.version === 'number' ? value.version : 0,
++      bytes: buffer.byteLength,
++      contentType: contentTypeOf(path),
++      data: buffer,
++      fetchedAt: Date.now(),
++    }
++    this.memory.set(fileKey(hostKey, sessionId, path), file)
++    this.revision.emit()
++    await this.evict()
++    const db = await this.database()
++    await liteIdbPut(db, STORE, fileKey(hostKey, sessionId, path), file)
++    return file
++  }
++
++  private async evict(): Promise<void> {
++    if (this.evicted || this.memory.size <= MAX_FILES) return
++    this.evicted = true
++    const files = [...this.memory.entries()].sort((left, right) => left[1].fetchedAt - right[1].fetchedAt)
++    let bytes = files.reduce((sum, entry) => sum + entry[1].bytes, 0)
++    const db = await this.database()
++    while (files.length > 0 && (files.length > MAX_FILES || bytes > MAX_TOTAL_BYTES)) {
++      const next = files.shift()
++      if (next === undefined) break
++      this.memory.delete(next[0])
++      bytes -= next[1].bytes
++      await liteIdbDelete(db, STORE, next[0])
++    }
++    this.evicted = false
++    this.revision.emit()
++  }
++}
++
++export interface RemoteFilesLike {
++  readBytes(sessionId: string, path: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
++}
++
++function fileKey(hostKey: string, sessionId: string, path: string): string {
++  return `${hostKey}\u0000${sessionId}\u0000${path}`
++}
++
++function toArrayBuffer(value: unknown): ArrayBuffer | undefined {
++  if (value instanceof ArrayBuffer) return value
++  if (ArrayBuffer.isView(value)) {
++    const view = value as ArrayBufferView
++    return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer
++  }
++  if (typeof value === 'object' && value !== null && 'buffer' in value) {
++    const buffer = (value as { buffer?: unknown }).buffer
++    if (buffer instanceof ArrayBuffer) return buffer
++  }
++  return undefined
++}
+diff --git a/packages/plugin/src/client/lite/index.ts b/packages/plugin/src/client/lite/index.ts
+new file mode 100644
+index 0000000..fa86d4f
+--- /dev/null
++++ b/packages/plugin/src/client/lite/index.ts
+@@ -0,0 +1,33 @@
++/** Public assembly point for the Remote Lite page. */
++
++import { createLiteApp, installLiteStyles } from './app.js'
++import { RemoteLiteRuntime, type LiteDeps } from './runtime.js'
++
++export interface RemoteLite {
++  readonly runtime: RemoteLiteRuntime
++  readonly Panel: () => unknown
++  readonly Icon: (props: { size?: number }) => unknown
++  readonly ToastHost: () => unknown
++  dispose(): void
++}
++
++export function createRemoteLite(
++  React: Parameters<typeof createLiteApp>[0],
++  deps: LiteDeps,
++  clientModuleId: string,
++): RemoteLite {
++  const runtime = new RemoteLiteRuntime(deps)
++  const app = createLiteApp(React, runtime)
++  const disposeStyles = installLiteStyles(clientModuleId)
++  runtime.start()
++  return {
++    runtime,
++    Panel: app.Panel,
++    Icon: app.Icon,
++    ToastHost: app.ToastHost,
++    dispose: () => {
++      disposeStyles()
++      runtime.dispose()
++    },
++  }
++}
+diff --git a/packages/plugin/src/client/lite/runtime.ts b/packages/plugin/src/client/lite/runtime.ts
+new file mode 100644
+index 0000000..92e29a9
+--- /dev/null
++++ b/packages/plugin/src/client/lite/runtime.ts
+@@ -0,0 +1,1111 @@
++/**
++ * Remote Lite runtime: one cache, one idle pump and one selection model shared
++ * by the page and the deliverables menu.
++ *
++ * The page itself is deliberately thin. Every authoritative snapshot still
++ * comes from the official Web client services; this runtime only mirrors it
++ * into local storage, decides what to prefetch while idle, and keeps the
++ * optimistic UI state the page renders instantly.
++ */
++
++import {
++  hostKeyOf,
++  LiteCache,
++  LiteEmitter,
++  modelsAreFresh,
++  type LiteDetail,
++  type LiteIndex,
++  type LiteModelCatalog,
++  type LiteSession,
++  type LiteWorkspace,
++  type RemoteStatusLike,
++} from './cache.js'
++import { CacheScheduler } from './scheduler.js'
++import { fileNameOf, LiteFileCache } from './file-cache.js'
++import { messageFileAttachment, messageFilePath } from '../../message-file-attachment.js'
++import { openListedSession } from '../task-notifications.js'
++
++export const LITE_PANEL_ID = 'ds-remote-lite'
++
++export type LiteTab = 'workspaces' | 'sessions' | 'models'
++
++export interface LiteUiState {
++  readonly revision: number
++  readonly hostKey: string
++  readonly status: RemoteStatusLike | undefined
++  readonly online: boolean
++  readonly selectedWorkspaceId: string | undefined
++  readonly selectedSessionId: string | undefined
++  readonly tab: LiteTab
++  readonly query: string
++  readonly modelQuery: string
++  readonly detail: LiteDetail | undefined
++  readonly detailLoading: boolean
++  readonly pendingModel: LitePendingModel | undefined
++  readonly modelLoading: boolean
++}
++
++export interface LitePendingModel {
++  readonly sessionId: string
++  readonly provider: string
++  readonly model: string
++  readonly reasoningEffort?: string
++}
++
++export interface LiteToast {
++  readonly id: number
++  readonly text: string
++  readonly kind: 'info' | 'success' | 'error'
++}
++
++interface SnapshotSource<T> {
++  getSnapshot(): T
++  subscribe(listener: () => void): () => void
++}
++
++interface StatusFeedLike {
++  getSnapshot(): RemoteStatusLike | undefined
++  subscribe(listener: (status: RemoteStatusLike) => void): () => void
++}
++
++export interface LiteDeps {
++  readonly workspaces: { readonly list: SnapshotSource<Record<string, unknown>>; connectWorkspace?(id: string): Promise<unknown> }
++  readonly sessions: { readonly list: SnapshotSource<Record<string, unknown>>; refresh?(): Promise<void>; refreshProjections?(id: string): Promise<void>; retain?(id: string, options: Record<string, unknown>): unknown }
++  readonly remote: () => RemoteNamespaceLike | undefined
++  readonly modelDirectories: () => unknown
++  readonly uiWorkspace: () => UiWorkspaceLike | undefined
++  readonly uiConversation: () => UiConversationLike | undefined
++  readonly layout: () => LayoutLike | undefined
++  readonly statusFeed: StatusFeedLike
++  readonly locale: { getLocale(): { active: string } }
++  readonly portal?: unknown
++}
++
++export interface RemoteNamespaceLike {
++  readonly models?: { catalog(): Promise<unknown> }
++  readonly session?: {
++    selectModel?(request: { sessionId: string; provider: string; model: string; reasoningEffort?: string }): Promise<unknown>
++  }
++  readonly workspaceFiles?: {
++    readBytes(sessionId: string, path: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
++  }
++}
++
++export interface UiWorkspaceLike {
++  openSession?(id: string): Promise<unknown> | unknown
++  openWorkspace?(id: string): Promise<unknown> | unknown
++  connectWorkspace?(id: string): Promise<unknown>
++}
++
++export interface UiConversationLike {
++  binding?(sessionId: string): {
++    target?(name: 'chat'): {
++      getSnapshot?(): { nodes?: { values?: () => Iterable<unknown> } } | undefined
++    } | undefined
++  } | undefined
++}
++
++export interface LayoutLike {
++  selectPanel?(id: string | null): void
++  panelInfo?: SnapshotSource<{ activePanelId?: string }>
++}
++
++export interface SchedulerView {
++  readonly queued: number
++  readonly running: string | undefined
++  readonly paused: boolean
++  readonly completed: number
++  readonly failed: number
++  readonly lastError: string | undefined
++  readonly idle: boolean
++}
++
++const MAX_PREFETCH_SESSIONS = 600
++const MAX_RECENT_PRIORITY = 40
++
++export class RemoteLiteRuntime {
++  readonly cache = new LiteCache()
++  readonly scheduler = new CacheScheduler()
++  readonly files = new LiteFileCache()
++  readonly revision = new LiteEmitter<void>()
++  readonly toasts = new LiteEmitter<void>()
++
++  private readonly disposers: (() => void)[] = []
++  private readonly listeners = new Set<() => void>()
++  private readonly toastItems: LiteToast[] = []
++  private toastSequence = 0
++  private modelGeneration = 0
++  private state: LiteUiState
++  private readonly sessionsByHost = new Map<string, LiteSession[]>()
++  private readonly workspacesByHost = new Map<string, LiteWorkspace[]>()
++  private lastSessionsSnapshot: unknown
++  private lastSessionsRows: readonly LiteSession[] | undefined
++  private lastWorkspacesSnapshot: unknown
++  private lastWorkspacesRows: readonly LiteWorkspace[] | undefined
++  private lastSyncSignature = ''
++  private syncTimer: ReturnType<typeof setTimeout> | undefined
++  private scanTimer: ReturnType<typeof setTimeout> | undefined
++  private observer: MutationObserver | undefined
++  private disposed = false
++  private started = false
++  private hostActivations = new Set<string>()
++  private readonly onPageHide = (): void => { this.cache.flushAll() }
++
++  constructor(private readonly deps: LiteDeps) {
++    const origin = typeof location === 'undefined' ? 'local' : location.origin
++    const hostKey = hostKeyOf(deps.statusFeed.getSnapshot(), origin)
++    this.state = {
++      revision: 0,
++      hostKey,
++      status: deps.statusFeed.getSnapshot(),
++      online: isOnlineStatus(deps.statusFeed.getSnapshot()),
++      selectedWorkspaceId: undefined,
++      selectedSessionId: undefined,
++      tab: 'sessions',
++      query: '',
++      modelQuery: '',
++      detail: undefined,
++      detailLoading: false,
++      pendingModel: undefined,
++      modelLoading: false,
++    }
++  }
++
++  // ---- external subscription surfaces -------------------------------------
++
++  subscribe = (listener: () => void): (() => void) => {
++    this.listeners.add(listener)
++    return () => { this.listeners.delete(listener) }
++  }
++
++  getSnapshot = (): LiteUiState => this.state
++
++  private notify(): void {
++    this.state = { ...this.state, revision: this.state.revision + 1 }
++    for (const listener of [...this.listeners]) {
++      try { listener() } catch { /* keep the page alive */ }
++    }
++    this.revision.emit()
++  }
++
++  private patch(patch: Partial<LiteUiState>): void {
++    this.state = { ...this.state, ...patch }
++    this.notify()
++  }
++
++  schedulerView(): SchedulerView {
++    const snapshot = this.scheduler.snapshot()
++    return {
++      queued: snapshot.queued,
++      running: snapshot.running,
++      paused: snapshot.paused,
++      completed: snapshot.completed,
++      failed: snapshot.failed,
++      lastError: snapshot.lastError,
++      idle: snapshot.idle,
++    }
++  }
++
++  // ---- lifecycle ----------------------------------------------------------
++
++  start(): void {
++    if (this.started || this.disposed) return
++    this.started = true
++    this.disposers.push(
++      this.deps.statusFeed.subscribe(status => this.onStatus(status)),
++      this.deps.workspaces.list.subscribe(() => this.scheduleSync()),
++      this.deps.sessions.list.subscribe(() => this.scheduleSync()),
++      this.scheduler.subscribe(() => this.notify()),
++      this.cache.revision.subscribe(() => this.notify()),
++      this.files.revision.subscribe(() => this.notify()),
++    )
++    if (typeof document !== 'undefined') {
++      document.addEventListener('visibilitychange', this.onVisibility)
++      window.addEventListener('pagehide', this.onPageHide)
++      this.installFileObserver()
++    }
++    const initial = this.deps.statusFeed.getSnapshot()
++    this.onStatus(initial ?? this.fallbackStatus())
++    this.cache.flushAll()
++  }
++
++  dispose(): void {
++    if (this.disposed) return
++    this.disposed = true
++    for (const dispose of this.disposers) {
++      try { dispose() } catch { /* already detached */ }
++    }
++    this.disposers.length = 0
++    this.observer?.disconnect()
++    if (this.syncTimer !== undefined) clearTimeout(this.syncTimer)
++    if (this.scanTimer !== undefined) clearTimeout(this.scanTimer)
++    if (typeof document !== 'undefined') {
++      document.removeEventListener('visibilitychange', this.onVisibility)
++      window.removeEventListener('pagehide', this.onPageHide)
++    }
++    this.cache.flushAll()
++    this.scheduler.dispose()
++  }
++
++  private fallbackStatus(): RemoteStatusLike {
++    return { mode: 'local', connected: true }
++  }
++
++  private onVisibility = (): void => {
++    if (typeof document !== 'undefined' && !document.hidden) {
++      this.scheduleSync()
++      this.scheduler.resume()
++    }
++  }
++
++  private onStatus(status: RemoteStatusLike | undefined): void {
++    const origin = typeof location === 'undefined' ? 'local' : location.origin
++    const hostKey = hostKeyOf(status, origin)
++    const changedHost = hostKey !== this.state.hostKey
++    this.patch({
++      status,
++      online: isOnlineStatus(status),
++      ...(changedHost ? {
++        hostKey,
++        selectedWorkspaceId: undefined,
++        selectedSessionId: undefined,
++        detail: undefined,
++        detailLoading: false,
++        pendingModel: undefined,
++      } : {}),
++    })
++    if (changedHost) {
++      this.scheduler.clear()
++      this.lastSyncSignature = ''
++      this.lastSessionsSnapshot = undefined
++      this.lastSessionsRows = undefined
++      this.lastWorkspacesSnapshot = undefined
++      this.lastWorkspacesRows = undefined
++    }
++    if (!this.hostActivations.has(hostKey)) void this.activate(hostKey).catch(() => { /* the cache is optional */ })
++    else this.scheduleSync()
++  }
++
++  private async activate(hostKey: string): Promise<void> {
++    if (this.hostActivations.has(hostKey)) {
++      this.scheduleSync()
++      return
++    }
++    this.hostActivations.add(hostKey)
++    try {
++      await this.cache.hydrate(hostKey)
++      if (this.disposed) return
++      this.scheduleSync()
++      this.enqueueModels(false)
++      this.enqueueDetails(false)
++      if (this.state.selectedSessionId !== undefined) this.promoteSession(this.state.selectedSessionId)
++      this.notify()
++    } catch (error) {
++      // Storage is an optimization; never let a blocked IndexedDB abort the page.
++      console.warn('ds-harness-remote: lite cache activation failed', error)
++    }
++  }
++
++  /** Make the page visible in the main column. */
++  open(): boolean {
++    const layout = this.deps.layout()
++    if (layout?.selectPanel !== undefined) {
++      try {
++        layout.selectPanel(LITE_PANEL_ID)
++        return true
++      } catch {
++        this.toast(this.text('openFailed'), 'error')
++        return false
++      }
++    }
++    return false
++  }
++
++  close(): void {
++    const layout = this.deps.layout()
++    if (layout?.selectPanel !== undefined) layout.selectPanel(null)
++  }
++
++  // ---- page actions -------------------------------------------------------
++
++  setTab(tab: LiteTab): void {
++    this.patch({ tab })
++    if (tab === 'models' && this.cache.read(this.state.hostKey).models === undefined) {
++      void this.loadModels(false)
++    }
++  }
++
++  setQuery(query: string): void {
++    this.patch({ query })
++  }
++
++  setModelQuery(query: string): void {
++    this.patch({ modelQuery: query })
++  }
++
++  selectWorkspace(workspaceId: string | undefined): void {
++    this.patch({ selectedWorkspaceId: workspaceId, tab: 'sessions' })
++    this.enqueueDetails(false)
++  }
++
++  selectSession(sessionId: string | undefined): void {
++    const detail = sessionId === undefined ? undefined : this.cache.peekDetail(this.state.hostKey, sessionId)
++    this.patch({
++      selectedSessionId: sessionId,
++      detail,
++      detailLoading: sessionId !== undefined && detail === undefined,
++      pendingModel: undefined,
++    })
++    if (sessionId === undefined) return
++    void this.loadDetail(sessionId)
++    this.enqueueFilesForSession(sessionId, 1)
++  }
++
++  async openSession(sessionId: string): Promise<void> {
++    this.patch({ selectedSessionId: sessionId })
++    try {
++      await openListedSession(
++        sessionId,
++        this.deps.workspaces as never,
++        this.deps.sessions as never,
++        this.deps.uiWorkspace() as never,
++      )
++    } catch {
++      this.toast(this.text('openFailed'), 'error')
++    }
++  }
++
++  async openWorkspace(workspaceId: string): Promise<void> {
++    this.patch({ selectedWorkspaceId: workspaceId })
++    try {
++      const ui = this.deps.uiWorkspace()
++      if (ui?.openWorkspace !== undefined) await ui.openWorkspace(workspaceId)
++      else if (ui?.connectWorkspace !== undefined) await ui.connectWorkspace(workspaceId)
++      else if (this.deps.workspaces.connectWorkspace !== undefined) await this.deps.workspaces.connectWorkspace(workspaceId)
++      else throw new Error('Workspace navigation unavailable')
++    } catch {
++      this.toast(this.text('openFailed'), 'error')
++    }
++  }
++
++  async loadDetail(sessionId: string): Promise<void> {
++    const hostKey = this.state.hostKey
++    const cached = this.cache.peekDetail(hostKey, sessionId)
++    if (cached !== undefined) {
++      if (this.state.selectedSessionId === sessionId) this.patch({ detail: cached, detailLoading: false })
++      return
++    }
++    this.patch({ detailLoading: true })
++    const stored = await this.cache.readDetail(hostKey, sessionId)
++    if (this.disposed || this.state.hostKey !== hostKey || this.state.selectedSessionId !== sessionId) return
++    if (stored !== undefined) {
++      this.patch({ detail: stored, detailLoading: false })
++    }
++    const taskId = this.detailTaskId(hostKey, sessionId)
++    this.scheduler.enqueue({
++      id: taskId,
++      priority: stored === undefined ? 0 : 3,
++      label: this.sessionLabel(hostKey, sessionId),
++      run: signal => this.cacheDetail(hostKey, sessionId, signal, true),
++    })
++  }
++
++  private promoteSession(sessionId: string): void {
++    const hostKey = this.state.hostKey
++    if (this.cache.hasDetail(hostKey, sessionId)) return
++    this.scheduler.enqueue({
++      id: this.detailTaskId(hostKey, sessionId),
++      priority: 0,
++      label: this.sessionLabel(hostKey, sessionId),
++      run: signal => this.cacheDetail(hostKey, sessionId, signal, true),
++    })
++  }
++
++  private sessionLabel(hostKey: string, sessionId: string): string {
++    return this.cache.read(hostKey).sessions.find(session => session.id === sessionId)?.displayTitle
++      ?? sessionId
++  }
++
++  async selectModel(input: LitePendingModel): Promise<void> {
++    const pending: LitePendingModel = input
++    const generation = ++this.modelGeneration
++    this.patch({ pendingModel: pending })
++    const remote = this.deps.remote()
++    if (remote?.session?.selectModel === undefined) {
++      this.patch({ pendingModel: undefined })
++      this.toast(this.text('modelFailed'), 'error')
++      return
++    }
++    try {
++      const result = await remote.session.selectModel({
++        sessionId: input.sessionId,
++        provider: input.provider,
++        model: input.model,
++        ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
++      })
++      if (generation !== this.modelGeneration) return
++      if (isRemoteFailure(result)) throw new Error(errorMessage(result))
++      const hostKey = this.state.hostKey
++      const current = this.cache.read(hostKey).sessions.find(session => session.id === input.sessionId)
++      const projectionValues = {
++        ...(current?.projectionValues ?? {}),
++        modelSelection: {
++          lastUsed: { provider: input.provider, model: input.model, ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }) },
++          next: { provider: input.provider, model: input.model, ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }) },
++        },
++      }
++      this.cache.mergeDetail(hostKey, {
++        sessionId: input.sessionId,
++        projectionValues,
++        fetchedAt: Date.now(),
++      })
++      const selected = this.state.hostKey === hostKey && this.state.selectedSessionId === input.sessionId
++      this.patch({
++        pendingModel: undefined,
++        ...(selected ? { detail: this.cache.peekDetail(hostKey, input.sessionId) } : {}),
++      })
++      this.toast(this.text('modelUpdated'), 'success')
++    } catch (error) {
++      if (generation !== this.modelGeneration) return
++      this.patch({ pendingModel: undefined })
++      this.toast(`${this.text('modelFailed')} ${errorMessage(error)}`.trim(), 'error')
++    }
++  }
++
++  cacheNow(): void {
++    this.scheduler.resume()
++    this.enqueueModels(true)
++    this.enqueueDetails(true)
++    if (this.state.selectedSessionId !== undefined) {
++      this.promoteSession(this.state.selectedSessionId)
++      this.enqueueFilesForSession(this.state.selectedSessionId, 1)
++    }
++    if (this.schedulerView().queued === 0) this.toast(this.text('allCached'), 'info')
++    else this.toast(this.text('cacheNowToast'), 'info')
++  }
++
++  toggleCache(): void {
++    if (this.scheduler.snapshot().paused) {
++      this.scheduler.resume()
++      this.toast(this.text('cacheResumedToast'), 'info')
++    } else {
++      this.scheduler.pause()
++      this.toast(this.text('cachePausedToast'), 'info')
++    }
++  }
++
++  async refresh(): Promise<void> {
++    try { await this.deps.sessions.refresh?.() } catch { /* surfaced by the store */ }
++    await this.loadModels(true)
++  }
++
++  clearCache(): void {
++    this.cache.clear(this.state.hostKey)
++    this.patch({ detail: undefined, detailLoading: false })
++    this.toast(this.text('cacheCleared'), 'success')
++  }
++
++  async loadModels(force: boolean): Promise<void> {
++    const hostKey = this.state.hostKey
++    const remote = this.deps.remote()
++    if (remote?.models?.catalog === undefined) return
++    this.patch({ modelLoading: true })
++    try {
++      const result = await remote.models.catalog()
++      if (isRemoteFailure(result)) throw new Error(errorMessage(result))
++      const value = remoteValue(result)
++      const catalog = normalizeCatalog(value)
++      if (catalog === undefined) throw new Error('The Host returned an unsupported model catalog.')
++      this.cache.setModels(hostKey, catalog)
++      if (force) this.toast(this.text('refreshDone'), 'success')
++    } catch (error) {
++      if (force) this.toast(`${this.text('modelFailed')} ${errorMessage(error)}`.trim(), 'error')
++    } finally {
++      this.patch({ modelLoading: false })
++    }
++  }
++
++  /** Cache one known workspace file immediately (also used by diagnostics). */
++  async cacheFileNow(sessionId: string, path: string): Promise<{ bytes: number; contentType: string }> {
++    const files = this.deps.remote()?.workspaceFiles
++    if (files === undefined) throw new Error(this.text('fileCacheFailed'))
++    const file = await this.files.ensure(this.state.hostKey, sessionId, path, () => files)
++    return { bytes: file.bytes, contentType: file.contentType }
++  }
++
++  async cacheSessionFiles(sessionId: string): Promise<void> {
++    const count = this.enqueueFilesForSession(sessionId, 1)
++    if (count === 0) {
++      this.toast(this.text('allCached'), 'info')
++      return
++    }
++    this.scheduler.resume()
++    this.toast(this.text('fileQueued'), 'info')
++  }
++
++  // ---- prefetch -----------------------------------------------------------
++
++  private scheduleSync(): void {
++    if (this.disposed) return
++    if (this.syncTimer !== undefined) clearTimeout(this.syncTimer)
++    this.syncTimer = setTimeout(() => {
++      this.syncTimer = undefined
++      this.syncLive()
++    }, 260)
++  }
++
++  private syncLive(): void {
++    if (this.disposed) return
++    try { this.syncLiveUnsafe() } catch (error) { console.warn('ds-harness-remote: lite sync failed', error) }
++  }
++
++  private syncLiveUnsafe(): void {
++    const hostKey = this.state.hostKey
++    const workspaces = this.deps.workspaces.list.getSnapshot()
++    const sessions = this.deps.sessions.list.getSnapshot()
++    const workspaceItems = Array.isArray(workspaces.items) ? workspaces.items as Record<string, unknown>[] : undefined
++    const sessionIds = Array.isArray(sessions.ids) ? sessions.ids as string[] : undefined
++    const byId = isRecord(sessions.byId) ? sessions.byId as Record<string, Record<string, unknown>> : undefined
++    const workspaceReady = workspaceItems !== undefined
++      && (workspaces.phase === 'ready' || workspaceItems.length > 0)
++    const sessionReady = sessionIds !== undefined && byId !== undefined
++      && (sessions.phase === 'ready' || sessionIds.length > 0)
++    const rows = sessionReady
++      ? sessionIds.map(id => ({ ...(byId[id] ?? {}), id })).filter(row => typeof row.id === 'string')
++      : undefined
++    const signature = JSON.stringify({
++      w: workspaceReady ? workspaceItems.map(item => [item.workspaceId, item.title, item.path, item.sessionIds, item.updatedAt]) : null,
++      s: rows === undefined ? null : rows.map(row => [row.id, row.title, row.displayTitle, row.updatedAt, row.running, row.blank, row.projectionValues?.modelSelection]),
++      a: workspaces.archivedSessionIds,
++      p: workspaces.pinnedSessionIds,
++      ws: workspaces.state,
++      ss: sessions.state,
++    })
++    if (signature === this.lastSyncSignature) return
++    this.lastSyncSignature = signature
++    this.cache.setLive(hostKey, {
++      ...(workspaceReady ? { workspaces: workspaceItems } : {}),
++      ...(rows === undefined ? {} : { sessions: rows }),
++      ...(Array.isArray(workspaces.archivedSessionIds) ? { archivedSessionIds: workspaces.archivedSessionIds as string[] } : {}),
++      ...(Array.isArray(workspaces.pinnedSessionIds) ? { pinnedSessionIds: workspaces.pinnedSessionIds as string[] } : {}),
++      workspaceState: workspaceState(workspaces.state),
++      sessionState: workspaceState(sessions.state),
++    })
++    if (workspaceReady) this.workspacesByHost.set(hostKey, this.cache.read(hostKey).workspaces.slice())
++    if (rows !== undefined) this.sessionsByHost.set(hostKey, this.cache.read(hostKey).sessions.slice())
++    if (this.state.selectedWorkspaceId !== undefined
++      && !this.cache.read(hostKey).workspaces.some(workspace => workspace.workspaceId === this.state.selectedWorkspaceId)) {
++      this.patch({ selectedWorkspaceId: undefined })
++    }
++    if (this.state.selectedSessionId !== undefined
++      && !this.cache.read(hostKey).sessions.some(session => session.id === this.state.selectedSessionId)) {
++      this.patch({ selectedSessionId: undefined, detail: undefined })
++    }
++    this.enqueueModels(false)
++    this.enqueueDetails(false)
++    this.enqueueSelectedFiles()
++  }
++
++  private enqueueModels(force: boolean): void {
++    const hostKey = this.state.hostKey
++    if (this.deps.remote()?.models?.catalog === undefined) return
++    const index = this.cache.read(hostKey)
++    if (!force && modelsAreFresh(index)) return
++    this.scheduler.enqueue({
++      id: `models:${hostKey}`,
++      priority: 1,
++      label: 'model catalog',
++      run: async signal => {
++        if (signal.aborted) return
++        const remote = this.deps.remote()
++        if (remote?.models?.catalog === undefined) return
++        const result = await remote.models.catalog()
++        if (signal.aborted) return
++        if (isRemoteFailure(result)) throw new Error(errorMessage(result))
++        const catalog = normalizeCatalog(remoteValue(result))
++        if (catalog === undefined) throw new Error('Unsupported model catalog')
++        this.cache.setModels(hostKey, catalog)
++      },
++    })
++  }
++
++  private enqueueDetails(force: boolean): void {
++    if (this.scheduler.snapshot().paused) return
++    const hostKey = this.state.hostKey
++    const status = this.state.status
++    if (status?.mode === 'remote' && status.connected === false) return
++    const sessions = this.cache.read(hostKey).sessions
++    if (sessions.length === 0) return
++    const selectedSession = this.state.selectedSessionId
++    const selectedWorkspace = this.state.selectedWorkspaceId
++    const workspaceIds = workspaceMap(this.cache.read(hostKey).workspaces)
++    const recent = [...sessions].sort((left, right) => right.updatedAt - left.updatedAt)
++    const recentIds = new Set(recent.slice(0, MAX_RECENT_PRIORITY).map(session => session.id))
++    let count = 0
++    for (const session of recent.slice(0, MAX_PREFETCH_SESSIONS)) {
++      if (count >= 160) break
++      if (!force && this.cache.hasDetail(hostKey, session.id)) continue
++      if (this.scheduler.has(this.detailTaskId(hostKey, session.id))) continue
++      const workspaceId = workspaceIds.get(session.id)
++      const priority = session.id === selectedSession
++        ? 0
++        : selectedWorkspace !== undefined && workspaceId === selectedWorkspace
++          ? 2
++          : recentIds.has(session.id) ? 3 : 5
++      this.scheduler.enqueue({
++        id: this.detailTaskId(hostKey, session.id),
++        priority,
++        label: session.displayTitle,
++        run: signal => this.cacheDetail(hostKey, session.id, signal, false),
++      })
++      count += 1
++    }
++  }
++
++  private detailTaskId(hostKey: string, sessionId: string): string {
++    return `detail:${hostKey}:${sessionId}`
++  }
++
++  private async cacheDetail(hostKey: string, sessionId: string, signal: AbortSignal, selected: boolean): Promise<void> {
++    try {
++      if (signal.aborted) return
++      await this.deps.sessions.refreshProjections?.(sessionId)
++      if (signal.aborted) return
++      const snapshot = this.deps.sessions.list.getSnapshot()
++      const byId = isRecord(snapshot.byId) ? snapshot.byId as Record<string, Record<string, unknown>> : undefined
++      const row = byId?.[sessionId]
++      if (row === undefined) {
++        const error = Object.assign(new Error('The session is no longer listed.'), { permanent: true })
++        throw error
++      }
++      const detail: LiteDetail = {
++        sessionId,
++        ...(isRecord(row.projectionValues) ? { projectionValues: row.projectionValues } : {}),
++        fetchedAt: Date.now(),
++      }
++      this.cache.mergeDetail(hostKey, detail)
++      if (selected && this.state.selectedSessionId === sessionId && this.state.hostKey === hostKey) {
++        this.patch({ detail, detailLoading: false })
++      }
++    } catch (error) {
++      if (selected && this.state.selectedSessionId === sessionId && this.state.hostKey === hostKey) {
++        this.patch({ detailLoading: false })
++      }
++      throw error
++    }
++  }
++
++  private enqueueSelectedFiles(): void {
++    const sessionId = this.state.selectedSessionId
++    if (sessionId === undefined) return
++    this.enqueueFilesForSession(sessionId, 2)
++  }
++
++  // ---- files --------------------------------------------------------------
++
++  private enqueueFilesForSession(sessionId: string, priority: number): number {
++    const hostKey = this.state.hostKey
++    const conversation = this.deps.uiConversation()
++    const binding = conversation?.binding?.(sessionId)
++    const target = binding?.target?.('chat')
++    const snapshot = target?.getSnapshot?.()
++    const nodes = snapshot?.nodes
++    if (nodes?.values === undefined) return 0
++    let count = 0
++    const seen = new Set<string>()
++    for (const node of nodes.values()) {
++      const data = isRecord(node) && isRecord(node.data) ? node.data : undefined
++      const content = Array.isArray(data?.content) ? data.content : undefined
++      if (content === undefined) continue
++      for (const block of content) {
++        const ref = messageFileAttachment(block)
++        if (ref === undefined) continue
++        const path = messageFilePath(ref)
++        if (seen.has(path) || this.files.peek(hostKey, sessionId, path) !== undefined) continue
++        seen.add(path)
++        this.enqueueFile(hostKey, sessionId, path, priority)
++        count += 1
++      }
++    }
++    return count
++  }
++
++  private enqueueFile(hostKey: string, sessionId: string, path: string, priority: number): void {
++    if (path.length === 0 || path.length > 4096) return
++    if (this.files.peek(hostKey, sessionId, path) !== undefined) return
++    const id = `file:${hostKey}:${sessionId}:${path}`
++    if (this.scheduler.has(id)) return
++    this.scheduler.enqueue({
++      id,
++      priority,
++      label: fileNameOf(path),
++      run: signal => this.cacheFile(hostKey, sessionId, path, signal),
++    })
++  }
++
++  private async cacheFile(hostKey: string, sessionId: string, path: string, signal: AbortSignal): Promise<void> {
++    if (signal.aborted) return
++    const files = this.deps.remote()?.workspaceFiles
++    if (files === undefined) throw new Error('Remote files are unavailable.')
++    await this.files.ensure(hostKey, sessionId, path, () => files, signal)
++  }
++
++  private installFileObserver(): void {
++    if (typeof MutationObserver === 'undefined') return
++    this.observer = new MutationObserver(() => {
++      if (this.scanTimer !== undefined) return
++      this.scanTimer = setTimeout(() => {
++        this.scanTimer = undefined
++        this.scanVisibleFiles()
++      }, 420)
++    })
++    this.observer.observe(document.body, { childList: true, subtree: true })
++    this.scanVisibleFiles()
++  }
++
++  private scanVisibleFiles(): void {
++    if (this.disposed) return
++    if (this.state.status?.mode === 'remote' && this.state.status.connected === false) return
++    const hostKey = this.state.hostKey
++    let queued = 0
++    for (const card of Array.from(document.querySelectorAll<HTMLElement>('[data-presented-file]'))) {
++      const trigger = card.querySelector<HTMLElement>('button[title]')
++      const sessionId = card.closest<HTMLElement>('[data-conversation-session]')?.getAttribute('data-conversation-session')
++      const path = trigger?.getAttribute('title') ?? undefined
++      if (sessionId === undefined || path === undefined || path === '') continue
++      if (this.files.peek(hostKey, sessionId, path) !== undefined) continue
++      this.enqueueFile(hostKey, sessionId, path, sessionId === this.state.selectedSessionId ? 1 : 4)
++      queued += 1
++      if (queued >= 24) break
++    }
++    const sessionId = document.querySelector<HTMLElement>('[data-conversation-session]')?.getAttribute('data-conversation-session')
++    if (sessionId !== undefined && document.querySelector('[data-message-attachments]') !== null) {
++      this.enqueueFilesForSession(sessionId, 4)
++    }
++  }
++
++  // ---- toasts -------------------------------------------------------------
++
++  toast(text: string, kind: LiteToast['kind'] = 'info'): void {
++    if (text.trim() === '') return
++    const item: LiteToast = { id: ++this.toastSequence, text, kind }
++    this.toastItems.push(item)
++    if (this.toastItems.length > 3) this.toastItems.shift()
++    this.toasts.emit()
++    this.notify()
++    setTimeout(() => {
++      const at = this.toastItems.findIndex(candidate => candidate.id === item.id)
++      if (at >= 0) this.toastItems.splice(at, 1)
++      this.toasts.emit()
++      this.notify()
++    }, 3600)
++  }
++
++  getToasts(): readonly LiteToast[] {
++    return this.toastItems
++  }
++
++  // ---- text helpers -------------------------------------------------------
++
++  text(key: LiteTextKey): string {
++    return this.deps.locale.getLocale().active === 'zh'
++      ? ZH[key] ?? key
++      : EN[key] ?? key
++  }
++
++  get lang(): 'zh' | 'en' {
++    return this.deps.locale.getLocale().active === 'zh' ? 'zh' : 'en'
++  }
++
++  // ---- page data ----------------------------------------------------------
++
++  cachedIndex(): LiteIndex {
++    return this.cache.read(this.state.hostKey)
++  }
++
++  liveWorkspaces(): readonly LiteWorkspace[] {
++    const snapshot = this.deps.workspaces.list.getSnapshot()
++    if (snapshot === this.lastWorkspacesSnapshot && this.lastWorkspacesRows !== undefined) {
++      return this.lastWorkspacesRows
++    }
++    const items = Array.isArray(snapshot.items) ? snapshot.items as unknown[] : []
++    const normalized = items
++      .map(item => normalizeWorkspace(item))
++      .filter((item): item is LiteWorkspace => item !== undefined)
++    let rows: readonly LiteWorkspace[]
++    if (normalized.length > 0 || snapshot.phase === 'ready') {
++      if (normalized.length > 0) this.workspacesByHost.set(this.state.hostKey, normalized)
++      rows = normalized.length > 0 ? normalized : this.workspacesByHost.get(this.state.hostKey) ?? []
++    } else {
++      rows = this.cache.read(this.state.hostKey).workspaces
++    }
++    this.lastWorkspacesSnapshot = snapshot
++    this.lastWorkspacesRows = rows
++    return rows
++  }
++
++  liveSessions(): readonly LiteSession[] {
++    const snapshot = this.deps.sessions.list.getSnapshot()
++    if (snapshot === this.lastSessionsSnapshot && this.lastSessionsRows !== undefined) {
++      return this.lastSessionsRows
++    }
++    const ids = Array.isArray(snapshot.ids) ? snapshot.ids as string[] : []
++    const byId = isRecord(snapshot.byId) ? snapshot.byId as Record<string, Record<string, unknown>> : {}
++    const normalized = ids
++      .map(id => normalizeSession({ ...(byId[id] ?? {}), id }))
++      .filter((item): item is LiteSession => item !== undefined)
++    let rows: readonly LiteSession[]
++    if (normalized.length > 0 || snapshot.phase === 'ready') {
++      if (normalized.length > 0) this.sessionsByHost.set(this.state.hostKey, normalized)
++      rows = normalized.length > 0 ? normalized : this.sessionsByHost.get(this.state.hostKey) ?? []
++    } else {
++      rows = this.cache.read(this.state.hostKey).sessions
++    }
++    this.lastSessionsSnapshot = snapshot
++    this.lastSessionsRows = rows
++    return rows
++  }
++
++  /** Cache detail peek used by the page before the async IDB read settles. */
++  peekDetail(sessionId: string): LiteDetail | undefined {
++    return this.cache.peekDetail(this.state.hostKey, sessionId)
++  }
++}
++
++// ---- pure helpers ---------------------------------------------------------
++
++export type LiteTextKey = keyof typeof EN
++
++const ZH: Record<LiteTextKey, string> = {
++  openFailed: '打开失败。',
++  refreshDone: '已刷新。',
++  ...{
++    title: '远程轻量界面',
++    subtitle: '只显示工作区、会话与模型；数据优先来自本机缓存',
++    tabsWorkspaces: '工作区', tabsSessions: '会话', tabsModels: '模型',
++    search: '搜索工作区、会话或模型', allSessions: '全部会话', open: '打开', openFull: '打开完整对话',
++    openWorkspace: '打开工作区', openSession: '打开会话', viewSessions: '查看会话', cachePaused: '缓存已暂停',
++    pauseCache: '暂停后台缓存', resumeCache: '继续后台缓存', cacheNow: '立即缓存', clearCache: '清除缓存',
++    clearCacheConfirm: '清除本机的远程轻量缓存？会话仍保留在远端。', cacheCleared: '本机缓存已清除。',
++    cacheSummary: '缓存 {sessions} 个会话 · {details} 个详情 · {models} 个模型', cacheIdle: '后台缓存空闲',
++    cacheQueue: '队列 {count}', cacheRunning: '正在缓存：{label}', cacheLastSync: '上次同步 {time}',
++    cacheNever: '尚未同步', online: '已连接', offline: '离线', localHost: '本机', remoteHost: '远程主机',
++    noWorkspaces: '还没有工作区。连接远程主机后会自动缓存。', noSessions: '没有匹配的会话。',
++    noModels: '尚未读取到模型目录。', loading: '读取中…', cached: '本地缓存', live: '实时', notCached: '未缓存',
++    model: '模型', defaultModel: '默认模型', selectSessionForModel: '先选择一个会话，才能切换它的模型。',
++    selectModel: '选择模型', modelUpdated: '模型已切换。', modelFailed: '模型切换失败。', reasoning: '推理强度',
++    reasoningDefault: '默认', workspace: '工作区', sessionCount: '共 {count} 个会话', updated: '更新于 {time}',
++    running: '运行中', idle: '空闲', blank: '空白会话', details: '会话详情',
++    detailsHint: '点击左侧或中间的会话查看缓存详情。', detailsLoading: '正在从远端读取会话详情…',
++    detailsCached: '详情已缓存', lastTurn: '最近轮次', cwd: '目录', parent: '父会话', path: '路径',
++    sessionsHint: '会话元数据会立即从本机缓存显示，同时在空闲时后台补齐。',
++    workspacesHint: '工作区来自本机快照与缓存；点击即可查看其中的会话。',
++    modelsHint: '模型目录会缓存在本机，切换只影响当前会话。',
++    filesCached: '已缓存 {count} 个文件（{size}）',
++    filesHint: '交付产物与消息附件在空闲时会预取到本机，右键菜单可直接打开本地副本。',
++    cacheFiles: '缓存本会话文件', fileQueued: '已加入本地缓存队列。', fileCached: '文件已缓存到本机。',
++    fileCacheFailed: '文件缓存失败。', openCached: '打开本地副本', saveCached: '保存本地副本',
++    openAndCache: '打开并缓存到本机', saveAndCache: '缓存并保存到本机', cacheNowToast: '已开始优先缓存。',
++    cachePausedToast: '后台缓存已暂停。', cacheResumedToast: '后台缓存已继续。', allCached: '没有需要补缓存的会话。',
++    refresh: '刷新', localOnlyNotice: '当前是本机工作区；连接远程主机后会自动启用后台缓存。',
++    archive: '归档', archived: '已归档', pinned: '置顶', copyPath: '复制路径', copied: '已复制。',
++    searchModels: '搜索模型', providerFailures: '部分提供方读取失败', noMatch: '没有匹配结果。', retry: '重试',
++    close: '关闭', closeLabel: '关闭轻量界面', openLite: '轻量界面', backToChat: '返回对话',
++  },
++} as Record<LiteTextKey, string>
++
++const EN: Record<string, string> = {
++  openFailed: 'Could not open it.',
++  refreshDone: 'Refreshed.',
++  title: 'Remote Lite',
++  subtitle: 'Workspaces, sessions and models only — cached locally first',
++  tabsWorkspaces: 'Workspaces', tabsSessions: 'Sessions', tabsModels: 'Models',
++  search: 'Search workspaces, sessions or models', allSessions: 'All sessions', open: 'Open', openFull: 'Open full conversation',
++  openWorkspace: 'Open workspace', openSession: 'Open session', viewSessions: 'View sessions', cachePaused: 'Caching paused',
++  pauseCache: 'Pause background cache', resumeCache: 'Resume background cache', cacheNow: 'Cache now', clearCache: 'Clear cache',
++  clearCacheConfirm: 'Clear the local Remote Lite cache? Remote sessions are untouched.', cacheCleared: 'Local cache cleared.',
++  cacheSummary: '{sessions} sessions · {details} details · {models} models cached', cacheIdle: 'Background cache idle',
++  cacheQueue: '{count} queued', cacheRunning: 'Caching: {label}', cacheLastSync: 'Last sync {time}', cacheNever: 'Not synced yet',
++  online: 'Connected', offline: 'Offline', localHost: 'This device', remoteHost: 'Remote Host',
++  noWorkspaces: 'No workspaces yet. Connect a Remote Host to start caching.', noSessions: 'No matching sessions.',
++  noModels: 'The model catalog has not been read yet.', loading: 'Loading…', cached: 'Local cache', live: 'Live', notCached: 'Not cached',
++  model: 'Model', defaultModel: 'Default model', selectSessionForModel: 'Select a session before switching its model.',
++  selectModel: 'Select model', modelUpdated: 'Model switched.', modelFailed: 'Could not switch the model.', reasoning: 'Reasoning',
++  reasoningDefault: 'Default', workspace: 'Workspace', sessionCount: '{count} sessions', updated: 'Updated {time}',
++  running: 'Running', idle: 'Idle', blank: 'Blank session', details: 'Session detail',
++  detailsHint: 'Pick a session to see its cached detail.', detailsLoading: 'Reading session detail from the Host…',
++  detailsCached: 'Detail cached', lastTurn: 'Last turn', cwd: 'Directory', parent: 'Parent', path: 'Path',
++  sessionsHint: 'Session metadata paints from the local cache, then fills in while idle.',
++  workspacesHint: 'Workspaces come from live snapshots and the local cache.',
++  modelsHint: 'The model catalog is cached locally; switching affects the selected session only.',
++  filesCached: '{count} files cached ({size})',
++  filesHint: 'Deliverables and attachments are prefetched while idle; the context menu opens the local copy.',
++  cacheFiles: 'Cache this session’s files', fileQueued: 'Added to the local cache queue.', fileCached: 'File cached locally.',
++  fileCacheFailed: 'File caching failed.', openCached: 'Open local copy', saveCached: 'Save local copy',
++  openAndCache: 'Open and cache locally', saveAndCache: 'Cache and save locally', cacheNowToast: 'Priority caching started.',
++  cachePausedToast: 'Background caching paused.', cacheResumedToast: 'Background caching resumed.', allCached: 'No sessions need caching.',
++  refresh: 'Refresh', localOnlyNotice: 'This is the local workspace. Background caching turns on after you connect a Remote Host.',
++  archive: 'Archive', archived: 'Archived', pinned: 'Pinned', copyPath: 'Copy path', copied: 'Copied.',
++  searchModels: 'Search models', providerFailures: 'Some providers failed', noMatch: 'No matches.', retry: 'Retry',
++  close: 'Close', closeLabel: 'Close Remote Lite', openLite: 'Lite UI', backToChat: 'Back to conversation',
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
++
++function normalizeWorkspace(value: unknown): LiteWorkspace | undefined {
++  if (!isRecord(value) || typeof value.workspaceId !== 'string' || typeof value.path !== 'string') return undefined
++  return {
++    workspaceId: value.workspaceId,
++    path: value.path,
++    title: typeof value.title === 'string' && value.title !== '' ? value.title : value.path,
++    sessionIds: Array.isArray(value.sessionIds) ? value.sessionIds.filter((item): item is string => typeof item === 'string') : [],
++    createdAt: typeof value.createdAt === 'string' ? value.createdAt : '',
++    updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : '',
++  }
++}
++
++function normalizeSession(value: unknown): LiteSession | undefined {
++  if (!isRecord(value) || typeof value.id !== 'string') return undefined
++  return {
++    id: value.id,
++    ...(typeof value.title === 'string' && value.title !== '' ? { title: value.title } : {}),
++    displayTitle: typeof value.displayTitle === 'string' && value.displayTitle !== '' ? value.displayTitle : value.id,
++    ...(typeof value.cwd === 'string' ? { cwd: value.cwd } : {}),
++    ...(typeof value.parentId === 'string' ? { parentId: value.parentId } : {}),
++    ...(typeof value.origin === 'string' ? { origin: value.origin } : {}),
++    updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
++    running: value.running === true,
++    blank: value.blank === true,
++    ...(typeof value.formatStatus === 'string' ? { formatStatus: value.formatStatus } : {}),
++    ...(isRecord(value.projectionValues) ? { projectionValues: value.projectionValues } : {}),
++  }
++}
++
++function workspaceState(value: unknown): LiteIndex['workspaceState'] {
++  return value === 'loading' || value === 'error' ? value : 'idle'
++}
++
++function workspaceMap(workspaces: readonly LiteWorkspace[]): Map<string, string> {
++  const map = new Map<string, string>()
++  for (const workspace of workspaces) {
++    for (const sessionId of workspace.sessionIds) map.set(sessionId, workspace.workspaceId)
++  }
++  return map
++}
++
++function isRemoteFailure(value: unknown): boolean {
++  return isRecord(value) && value.ok === false
++}
++
++function remoteValue(value: unknown): unknown {
++  return isRecord(value) && value.ok === true ? value.value : value
++}
++
++function isOnlineStatus(status: RemoteStatusLike | undefined): boolean {
++  // Local mode has no Remote carrier; `connected: false` there describes the
++  // dormant Remote channel, not an unavailable local Host.
++  return status === undefined || status.mode !== 'remote' || status.connected !== false
++}
++
++function errorMessage(value: unknown): string {
++  if (!isRecord(value)) return String(value ?? '')
++  const error = value.error
++  if (isRecord(error) && typeof error.message === 'string') return error.message
++  if (typeof value.message === 'string') return value.message
++  return ''
++}
++
++function normalizeCatalog(value: unknown): LiteModelCatalog | undefined {
++  if (!isRecord(value) || !Array.isArray(value.groups)) return undefined
++  const groups = value.groups
++    .filter((group): group is Record<string, unknown> => isRecord(group)
++      && typeof group.id === 'string' && Array.isArray(group.models))
++    .map(group => ({
++      id: group.id as string,
++      name: typeof group.name === 'string' ? group.name : group.id as string,
++      models: (group.models as unknown[])
++        .filter((model): model is Record<string, unknown> => isRecord(model) && typeof model.id === 'string')
++        .map(model => ({
++          id: model.id as string,
++          name: typeof model.name === 'string' ? model.name : model.id as string,
++          ...(typeof model.description === 'string' ? { description: model.description } : {}),
++          ...(typeof model.badge === 'string' ? { badge: model.badge } : {}),
++          ...(isRecord(model.reasoning) && Array.isArray(model.reasoning.efforts)
++            ? {
++              reasoning: {
++                efforts: model.reasoning.efforts
++                  .filter((effort): effort is Record<string, unknown> => isRecord(effort) && typeof effort.id === 'string')
++                  .map(effort => ({
++                    id: effort.id as string,
++                    name: typeof effort.name === 'string' ? effort.name : effort.id as string,
++                    ...(typeof effort.description === 'string' ? { description: effort.description } : {}),
++                  })),
++                ...(typeof model.reasoning.defaultEffort === 'string' ? { defaultEffort: model.reasoning.defaultEffort } : {}),
++              },
++            }
++            : {}),
++        })),
++    }))
++  const defaultSelection = isRecord(value.default) && typeof value.default.provider === 'string' && typeof value.default.model === 'string'
++    ? {
++      provider: value.default.provider,
++      model: value.default.model,
++      ...(typeof value.default.reasoningEffort === 'string' ? { reasoningEffort: value.default.reasoningEffort } : {}),
++    }
++    : { provider: groups[0]?.id ?? '', model: (groups[0]?.models[0]?.id as string | undefined) ?? '' }
++  const failures = Array.isArray(value.failures)
++    ? value.failures.filter((failure): failure is Record<string, unknown> => isRecord(failure) && typeof failure.id === 'string')
++      .map(failure => ({
++        id: failure.id as string,
++        name: typeof failure.name === 'string' ? failure.name : failure.id as string,
++        message: typeof failure.message === 'string' ? failure.message : '',
++      }))
++    : []
++  return {
++    default: defaultSelection,
++    routableProviders: Array.isArray(value.routableProviders)
++      ? value.routableProviders.filter((item): item is string => typeof item === 'string')
++      : groups.map(group => group.id),
++    groups: groups as LiteModelCatalog['groups'],
++    failures,
++  }
++}
++
++export function formatBytes(bytes: number): string {
++  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
++  const units = ['B', 'KiB', 'MiB', 'GiB']
++  const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
++  const value = bytes / 1024 ** index
++  return `${value >= 10 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`
++}
++
++export function formatTime(value: number | string | undefined, lang: 'zh' | 'en'): string {
++  if (value === undefined) return lang === 'zh' ? '未知' : 'unknown'
++  const date = typeof value === 'number' ? new Date(value) : new Date(value)
++  if (Number.isNaN(date.getTime())) return lang === 'zh' ? '未知' : 'unknown'
++  try {
++    return new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en', {
++      hour: '2-digit',
++      minute: '2-digit',
++      month: '2-digit',
++      day: '2-digit',
++    }).format(date)
++  } catch {
++    return date.toLocaleString()
++  }
++}
++
++export function formatRelative(value: number, lang: 'zh' | 'en'): string {
++  const diff = Date.now() - value
++  if (!Number.isFinite(diff) || value <= 0) return '—'
++  const seconds = Math.round(diff / 1000)
++  if (seconds < 45) return lang === 'zh' ? '刚刚' : 'just now'
++  const minutes = Math.round(seconds / 60)
++  if (minutes < 60) return lang === 'zh' ? `${minutes} 分钟前` : `${minutes}m ago`
++  const hours = Math.round(minutes / 60)
++  if (hours < 24) return lang === 'zh' ? `${hours} 小时前` : `${hours}h ago`
++  const days = Math.round(hours / 24)
++  return lang === 'zh' ? `${days} 天前` : `${days}d ago`
++}
+diff --git a/packages/plugin/src/client/lite/scheduler.ts b/packages/plugin/src/client/lite/scheduler.ts
+new file mode 100644
+index 0000000..2d4dbec
+--- /dev/null
++++ b/packages/plugin/src/client/lite/scheduler.ts
+@@ -0,0 +1,229 @@
++/**
++ * Low-priority background cache pump.
++ *
++ * Remote round trips are slow and the page is far more useful than any single
++ * prefetched row. The pump therefore runs at most one task at a time, only
++ * after the user has been idle for a moment, and lets a newly selected row
++ * preempt an older, lower-priority row. Tasks are idempotent by id so an
++ * updated priority replaces the queued work instead of duplicating it.
++ */
++
++export interface CacheTask {
++  readonly id: string
++  /** Lower runs first. 0 is the row the user is looking at. */
++  readonly priority: number
++  readonly label: string
++  readonly run: (signal: AbortSignal) => Promise<void>
++}
++
++export interface SchedulerSnapshot {
++  readonly queued: number
++  readonly running: string | undefined
++  readonly runningPriority: number | undefined
++  readonly paused: boolean
++  readonly completed: number
++  readonly failed: number
++  readonly lastError: string | undefined
++  readonly idle: boolean
++}
++
++type IdleDeadlineLike = { readonly timeRemaining?: () => number }
++
++type RequestIdleCallback = (callback: (deadline: IdleDeadlineLike) => void, options?: { timeout?: number }) => number
++
++const USER_IDLE_MS = 700
++const MAX_CONSECUTIVE_FAILURES = 3
++
++export class CacheScheduler {
++  private readonly tasks = new Map<string, CacheTask>()
++  private running: CacheTask | undefined
++  private aborter: AbortController | undefined
++  private timer: ReturnType<typeof setTimeout> | undefined
++  private idleHandle: number | undefined
++  private paused = false
++  private disposed = false
++  private completed = 0
++  private failed = 0
++  private lastError: string | undefined
++  private lastActivity = 0
++  private readonly failures = new Map<string, number>()
++  private readonly listeners = new Set<() => void>()
++  private readonly activityHandler = (): void => { this.lastActivity = Date.now() }
++
++  constructor() {
++    if (typeof document !== 'undefined') {
++      for (const name of ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart'] as const) {
++        document.addEventListener(name, this.activityHandler, { passive: true, capture: true })
++      }
++      document.addEventListener('visibilitychange', this.visibilityHandler)
++    }
++  }
++
++  private visibilityHandler = (): void => {
++    if (typeof document !== 'undefined' && document.hidden) this.timer !== undefined && clearTimeout(this.timer)
++    else this.pumpLater()
++  }
++
++  subscribe = (listener: () => void): (() => void) => {
++    this.listeners.add(listener)
++    return () => { this.listeners.delete(listener) }
++  }
++
++  snapshot(): SchedulerSnapshot {
++    return {
++      queued: this.tasks.size,
++      running: this.running?.label,
++      runningPriority: this.running?.priority,
++      paused: this.paused,
++      completed: this.completed,
++      failed: this.failed,
++      lastError: this.lastError,
++      idle: this.tasks.size === 0 && this.running === undefined,
++    }
++  }
++
++  private changed(): void {
++    for (const listener of [...this.listeners]) {
++      try { listener() } catch { /* keep maintenance alive */ }
++    }
++  }
++
++  /** Add or reprioritize one task. Higher priority replaces a queued lower one. */
++  enqueue(task: CacheTask): void {
++    if (this.disposed) return
++    const existing = this.tasks.get(task.id)
++    if (existing !== undefined && existing.priority <= task.priority) return
++    this.tasks.set(task.id, task)
++    if (this.running !== undefined && task.priority < this.running.priority) {
++      // A row the user just selected should not wait behind a stale prefetch.
++      this.aborter?.abort()
++    }
++    this.changed()
++    this.pumpLater()
++  }
++
++  remove(id: string): void {
++    if (!this.tasks.delete(id)) return
++    this.changed()
++  }
++
++  has(id: string): boolean {
++    return this.tasks.has(id)
++  }
++
++  pause(): void {
++    if (this.paused) return
++    this.paused = true
++    this.aborter?.abort()
++    this.changed()
++  }
++
++  resume(): void {
++    if (!this.paused) return
++    this.paused = false
++    this.changed()
++    this.pumpLater()
++  }
++
++  toggle(): void {
++    if (this.paused) this.resume()
++    else this.pause()
++  }
++
++  /** Drop pending work; used when the page tears down or the Host changes. */
++  clear(): void {
++    for (const id of [...this.tasks.keys()]) this.tasks.delete(id)
++    this.aborter?.abort()
++    this.changed()
++  }
++
++  dispose(): void {
++    this.disposed = true
++    this.clear()
++    if (this.timer !== undefined) clearTimeout(this.timer)
++    if (this.idleHandle !== undefined && typeof cancelIdleCallback === 'function') cancelIdleCallback(this.idleHandle)
++    if (typeof document !== 'undefined') {
++      for (const name of ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart'] as const) {
++        document.removeEventListener(name, this.activityHandler, { capture: true })
++      }
++      document.removeEventListener('visibilitychange', this.visibilityHandler)
++    }
++  }
++
++  private pumpLater(delay = 0): void {
++    if (this.disposed || this.paused || this.timer !== undefined || this.idleHandle !== undefined) return
++    if (typeof document !== 'undefined' && document.hidden) return
++    if (this.tasks.size === 0) return
++    const wait = Math.max(delay, this.idleFor())
++    const start = (): void => {
++      this.idleHandle = undefined
++      this.timer = undefined
++      void this.pump()
++    }
++    const idle = (globalThis as { requestIdleCallback?: RequestIdleCallback }).requestIdleCallback
++    if (wait === 0 && typeof idle === 'function') {
++      this.idleHandle = idle(() => { this.timer = undefined; this.idleHandle = undefined; void this.pump() }, { timeout: 1200 })
++      return
++    }
++    this.timer = setTimeout(start, wait)
++  }
++
++  private idleFor(): number {
++    const since = Date.now() - this.lastActivity
++    return since >= USER_IDLE_MS ? 0 : USER_IDLE_MS - since
++  }
++
++  private async pump(): Promise<void> {
++    if (this.disposed || this.paused || (typeof document !== 'undefined' && document.hidden)) return
++    if (this.running !== undefined) return
++    if (this.idleFor() > 0) { this.pumpLater(); return }
++    const next = this.nextTask()
++    if (next === undefined) { this.changed(); return }
++    this.tasks.delete(next.id)
++    this.running = next
++    const aborter = new AbortController()
++    this.aborter = aborter
++    this.changed()
++    let aborted = false
++    try {
++      await next.run(aborter.signal)
++      this.completed += 1
++      this.failures.delete(next.id)
++    } catch (error) {
++      aborted = aborter.signal.aborted
++      if (!aborted) {
++        const count = (this.failures.get(next.id) ?? 0) + 1
++        this.failures.set(next.id, count)
++        this.failed += 1
++        this.lastError = messageOf(error)
++        const permanent = (error as { permanent?: unknown } | null)?.permanent === true
++        // Retry transient failures a bounded number of times; a permanent
++        // business answer (a removed Session, a denied file) is not a network
++        // blip, so leave the row available to the next explicit selection.
++        if (!permanent && count < MAX_CONSECUTIVE_FAILURES && !this.disposed) {
++          this.tasks.set(next.id, next)
++        }
++      }
++    } finally {
++      if (this.running === next) this.running = undefined
++      if (this.aborter === aborter) this.aborter = undefined
++      if (aborted && !this.disposed) this.tasks.set(next.id, next)
++      this.changed()
++      if (!this.disposed) this.pumpLater()
++    }
++  }
++
++  private nextTask(): CacheTask | undefined {
++    let best: CacheTask | undefined
++    for (const task of this.tasks.values()) {
++      if (best === undefined || task.priority < best.priority) best = task
++    }
++    return best
++  }
++}
++
++function messageOf(reason: unknown): string {
++  if (reason instanceof Error) return reason.message
++  const text = String(reason ?? '')
++  return text.length > 240 ? `${text.slice(0, 237)}…` : text
++}
+diff --git a/packages/plugin/src/client/lite/text.ts b/packages/plugin/src/client/lite/text.ts
+new file mode 100644
+index 0000000..477cdce
+--- /dev/null
++++ b/packages/plugin/src/client/lite/text.ts
+@@ -0,0 +1,287 @@
++/**
++ * Copy for the Remote Lite page. The large plugin locale table stays dedicated
++ * to the existing Remote surfaces; this page is self-contained and only needs
++ * Chinese and English with an English fallback for the other supported locales.
++ */
++
++export type LiteStrings = ReturnType<typeof liteText>
++
++export function liteText(lang: string): {
++  title: string
++  subtitle: string
++  tabsWorkspaces: string
++  tabsSessions: string
++  tabsModels: string
++  search: string
++  allSessions: string
++  open: string
++  openFull: string
++  openWorkspace: string
++  openSession: string
++  viewSessions: string
++  cachePaused: string
++  pauseCache: string
++  resumeCache: string
++  cacheNow: string
++  clearCache: string
++  clearCacheConfirm: string
++  cacheCleared: string
++  cacheSummary: string
++  cacheIdle: string
++  cacheQueue: string
++  cacheRunning: string
++  cacheLastSync: string
++  cacheNever: string
++  online: string
++  offline: string
++  localHost: string
++  remoteHost: string
++  noWorkspaces: string
++  noSessions: string
++  noModels: string
++  loading: string
++  cached: string
++  live: string
++  notCached: string
++  model: string
++  defaultModel: string
++  selectSessionForModel: string
++  selectModel: string
++  modelUpdated: string
++  modelFailed: string
++  reasoning: string
++  reasoningDefault: string
++  workspace: string
++  sessionCount: string
++  updated: string
++  running: string
++  idle: string
++  blank: string
++  details: string
++  detailsHint: string
++  detailsLoading: string
++  detailsCached: string
++  lastTurn: string
++  cwd: string
++  parent: string
++  path: string
++  sessionsHint: string
++  workspacesHint: string
++  modelsHint: string
++  filesCached: string
++  filesHint: string
++  cacheFiles: string
++  fileQueued: string
++  fileCached: string
++  fileCacheFailed: string
++  openCached: string
++  saveCached: string
++  openAndCache: string
++  saveAndCache: string
++  cacheNowToast: string
++  cachePausedToast: string
++  cacheResumedToast: string
++  allCached: string
++  refresh: string
++  localOnlyNotice: string
++  archive: string
++  archived: string
++  pinned: string
++  copyPath: string
++  copied: string
++  searchModels: string
++  providerFailures: string
++  noMatch: string
++  retry: string
++  close: string
++  closeLabel: string
++  openLite: string
++  backToChat: string
++} {
++  if (lang === 'zh') {
++    return {
++      title: '远程轻量界面',
++      subtitle: '只显示工作区、会话与模型；数据优先来自本机缓存',
++      tabsWorkspaces: '工作区',
++      tabsSessions: '会话',
++      tabsModels: '模型',
++      search: '搜索工作区、会话或模型',
++      allSessions: '全部会话',
++      open: '打开',
++      openFull: '打开完整对话',
++      openWorkspace: '打开工作区',
++      openSession: '打开会话',
++      viewSessions: '查看会话',
++      cachePaused: '缓存已暂停',
++      pauseCache: '暂停后台缓存',
++      resumeCache: '继续后台缓存',
++      cacheNow: '立即缓存',
++      clearCache: '清除缓存',
++      clearCacheConfirm: '清除本机的远程轻量缓存？会话仍保留在远端。',
++      cacheCleared: '本机缓存已清除。',
++      cacheSummary: '缓存 {sessions} 个会话 · {details} 个详情 · {models} 个模型',
++      cacheIdle: '后台缓存空闲',
++      cacheQueue: '队列 {count}',
++      cacheRunning: '正在缓存：{label}',
++      cacheLastSync: '上次同步 {time}',
++      cacheNever: '尚未同步',
++      online: '已连接',
++      offline: '离线',
++      localHost: '本机',
++      remoteHost: '远程主机',
++      noWorkspaces: '还没有工作区。连接远程主机后会自动缓存。',
++      noSessions: '没有匹配的会话。',
++      noModels: '尚未读取到模型目录。',
++      loading: '读取中…',
++      cached: '本地缓存',
++      live: '实时',
++      notCached: '未缓存',
++      model: '模型',
++      defaultModel: '默认模型',
++      selectSessionForModel: '先选择一个会话，才能切换它的模型。',
++      selectModel: '选择模型',
++      modelUpdated: '模型已切换。',
++      modelFailed: '模型切换失败。',
++      reasoning: '推理强度',
++      reasoningDefault: '默认',
++      workspace: '工作区',
++      sessionCount: '共 {count} 个会话',
++      updated: '更新于 {time}',
++      running: '运行中',
++      idle: '空闲',
++      blank: '空白会话',
++      details: '会话详情',
++      detailsHint: '点击左侧或中间的会话查看缓存详情。',
++      detailsLoading: '正在从远端读取会话详情…',
++      detailsCached: '详情已缓存',
++      lastTurn: '最近轮次',
++      cwd: '目录',
++      parent: '父会话',
++      path: '路径',
++      sessionsHint: '会话元数据会立即从本机缓存显示，同时在空闲时后台补齐。',
++      workspacesHint: '工作区来自本机快照与缓存；点击即可查看其中的会话。',
++      modelsHint: '模型目录会缓存在本机，切换只影响当前会话。',
++      filesCached: '已缓存 {count} 个文件（{size}）',
++      filesHint: '交付产物与消息附件在空闲时会预取到本机，右键菜单可直接打开本地副本。',
++      cacheFiles: '缓存本会话文件',
++      fileQueued: '已加入本地缓存队列。',
++      fileCached: '文件已缓存到本机。',
++      fileCacheFailed: '文件缓存失败。',
++      openCached: '打开本地副本',
++      saveCached: '保存本地副本',
++      openAndCache: '打开并缓存到本机',
++      saveAndCache: '缓存并保存到本机',
++      cacheNowToast: '已开始优先缓存。',
++      cachePausedToast: '后台缓存已暂停。',
++      cacheResumedToast: '后台缓存已继续。',
++      allCached: '没有需要补缓存的会话。',
++      refresh: '刷新',
++      localOnlyNotice: '当前是本机工作区；连接远程主机后会自动启用后台缓存。',
++      archive: '归档',
++      archived: '已归档',
++      pinned: '置顶',
++      copyPath: '复制路径',
++      copied: '已复制。',
++      searchModels: '搜索模型',
++      providerFailures: '部分提供方读取失败',
++      noMatch: '没有匹配结果。',
++      retry: '重试',
++      close: '关闭',
++      closeLabel: '关闭轻量界面',
++      openLite: '轻量界面',
++      backToChat: '返回对话',
++    }
++  }
++  return {
++    title: 'Remote Lite',
++    subtitle: 'Workspaces, sessions and models only — cached locally first',
++    tabsWorkspaces: 'Workspaces',
++    tabsSessions: 'Sessions',
++    tabsModels: 'Models',
++    search: 'Search workspaces, sessions or models',
++    allSessions: 'All sessions',
++    open: 'Open',
++    openFull: 'Open full conversation',
++    openWorkspace: 'Open workspace',
++    openSession: 'Open session',
++    viewSessions: 'View sessions',
++    cachePaused: 'Caching paused',
++    pauseCache: 'Pause background cache',
++    resumeCache: 'Resume background cache',
++    cacheNow: 'Cache now',
++    clearCache: 'Clear cache',
++    clearCacheConfirm: 'Clear the local Remote Lite cache? Remote sessions are untouched.',
++    cacheCleared: 'Local cache cleared.',
++    cacheSummary: '{sessions} sessions · {details} details · {models} models cached',
++    cacheIdle: 'Background cache idle',
++    cacheQueue: '{count} queued',
++    cacheRunning: 'Caching: {label}',
++    cacheLastSync: 'Last sync {time}',
++    cacheNever: 'Not synced yet',
++    online: 'Connected',
++    offline: 'Offline',
++    localHost: 'This device',
++    remoteHost: 'Remote Host',
++    noWorkspaces: 'No workspaces yet. Connect a Remote Host to start caching.',
++    noSessions: 'No matching sessions.',
++    noModels: 'The model catalog has not been read yet.',
++    loading: 'Loading…',
++    cached: 'Local cache',
++    live: 'Live',
++    notCached: 'Not cached',
++    model: 'Model',
++    defaultModel: 'Default model',
++    selectSessionForModel: 'Select a session before switching its model.',
++    selectModel: 'Select model',
++    modelUpdated: 'Model switched.',
++    modelFailed: 'Could not switch the model.',
++    reasoning: 'Reasoning',
++    reasoningDefault: 'Default',
++    workspace: 'Workspace',
++    sessionCount: '{count} sessions',
++    updated: 'Updated {time}',
++    running: 'Running',
++    idle: 'Idle',
++    blank: 'Blank session',
++    details: 'Session detail',
++    detailsHint: 'Pick a session to see its cached detail.',
++    detailsLoading: 'Reading session detail from the Host…',
++    detailsCached: 'Detail cached',
++    lastTurn: 'Last turn',
++    cwd: 'Directory',
++    parent: 'Parent',
++    path: 'Path',
++    sessionsHint: 'Session metadata paints from the local cache, then fills in while idle.',
++    workspacesHint: 'Workspaces come from live snapshots and the local cache.',
++    modelsHint: 'The model catalog is cached locally; switching affects the selected session only.',
++    filesCached: '{count} files cached ({size})',
++    filesHint: 'Deliverables and attachments are prefetched while idle; the context menu opens the local copy.',
++    cacheFiles: 'Cache this session’s files',
++    fileQueued: 'Added to the local cache queue.',
++    fileCached: 'File cached locally.',
++    fileCacheFailed: 'File caching failed.',
++    openCached: 'Open local copy',
++    saveCached: 'Save local copy',
++    openAndCache: 'Open and cache locally',
++    saveAndCache: 'Cache and save locally',
++    cacheNowToast: 'Priority caching started.',
++    cachePausedToast: 'Background caching paused.',
++    cacheResumedToast: 'Background caching resumed.',
++    allCached: 'No sessions need caching.',
++    refresh: 'Refresh',
++    localOnlyNotice: 'This is the local workspace. Background caching turns on after you connect a Remote Host.',
++    archive: 'Archive',
++    archived: 'Archived',
++    pinned: 'Pinned',
++    copyPath: 'Copy path',
++    copied: 'Copied.',
++    searchModels: 'Search models',
++    providerFailures: 'Some providers failed',
++    noMatch: 'No matches.',
++    retry: 'Retry',
++    close: 'Close',
++    closeLabel: 'Close Remote Lite',
++    openLite: 'Lite UI',
++    backToChat: 'Back to conversation',
++  }
++}
+diff --git a/packages/plugin/src/client/shell.ts b/packages/plugin/src/client/shell.ts
+index 25a7e97..ef19083 100644
+--- a/packages/plugin/src/client/shell.ts
++++ b/packages/plugin/src/client/shell.ts
+@@ -92,6 +92,8 @@ export function installStyle(clientModuleId: string): () => void {
+ .dshRemotePage .dshRemotePageActions>button:disabled{opacity:.45;cursor:default}
+ .dshRemotePage .dshRemotePageActions>.dshRemotePageBack{width:auto;min-width:0;padding:0 12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;font-weight:500}
+ .dshRemotePage .dshRemotePageActions>.dshRemotePageBack:hover:not(:disabled){border-color:var(--dsw-alias-label-dimmed);color:var(--dsw-alias-label-primary)}
++.dshRemotePage .dshRemotePageActions>.dshRemotePageLite{width:auto;min-width:0;display:inline-flex;align-items:center;gap:6px;padding:0 12px;border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 7%,transparent);color:var(--dsw-alias-brand-primary);font:inherit;font-size:12px;font-weight:600;white-space:nowrap}
++.dshRemotePage .dshRemotePageActions>.dshRemotePageLite:hover:not(:disabled){border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 48%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary)}
+ .dshRemotePage .dshRemotePageRefresh{min-width:34px;padding:0;font:inherit;font-size:13px}
+ .dshRemotePage .dshRemotePageClose{width:34px;padding:0;font-size:24px}
+ .dshRemotePage .dshRemoteRefreshIcon{width:16px;height:16px}
+diff --git a/packages/plugin/src/client/workspace-download.ts b/packages/plugin/src/client/workspace-download.ts
+index d219b8e..461761e 100644
+--- a/packages/plugin/src/client/workspace-download.ts
++++ b/packages/plugin/src/client/workspace-download.ts
+@@ -1,6 +1,7 @@
+ import type { Translate } from '../client-locale.js'
+ import type { StatusFeed } from '../status-stream.js'
+ import type { RemoteStatus } from './types.js'
++import { fileNameOf, type LiteFileCache } from './lite/file-cache.js'
+ 
+ interface DownloadTarget {
+   sessionId?: string
+@@ -16,11 +17,31 @@ export interface WorkspaceDownloadMenus {
+   }): () => void
+ }
+ 
++export interface WorkspaceDownloadOptions {
++  readonly fileCache: LiteFileCache
++  readonly getHostKey: () => string
++  readonly getStatus: () => RemoteStatus | undefined
++  readonly getRemote: () => { readonly workspaceFiles?: {
++    readBytes(sessionId: string, path: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
++  } } | undefined
++  readonly text: (key: string) => string
++  readonly toast: (text: string, kind?: 'info' | 'success' | 'error') => void
++}
++
++/**
++ * Deliverable and attachment context-menu contributions.
++ *
++ * The menu resolves from the local index, so it opens immediately; a cached
++ * copy opens without a round trip, while a miss reports that it is being
++ * cached and completes in the background. No entry waits for the Host while
++ * the menu is being built.
++ */
+ export function installWorkspaceDownload(
+   menus: WorkspaceDownloadMenus,
+   status: StatusFeed<RemoteStatus>,
+-  control: <T>(endpoint: string, payload: unknown) => Promise<T>,
++  _control: <T>(endpoint: string, payload: unknown) => Promise<T>,
+   t: Translate,
++  options?: WorkspaceDownloadOptions,
+ ): () => void {
+   const disposers = (['file', 'image'] as const).map(target => menus.register({
+     id: `ds-harness-remote.workspace-download.${target}`,
+@@ -28,29 +49,70 @@ export function installWorkspaceDownload(
+     order: 190,
+     resolve: ({ sessionId, path }) => {
+       const current = status.getSnapshot()
+-      if (!sessionId || !path || current?.mode !== 'remote' || current.backend !== 'harness'
+-        || current.connected !== true || !current.binaryWorkspaceDownload) return []
+-      const targetDeviceId = current.connectedTargetDeviceId
+-      if (!targetDeviceId) return []
+-      return [{
+-        id: 'download-original',
+-        label: t('downloadRemoteOriginal'),
+-        failureLabel: t('downloadRemoteOriginalFailed'),
+-        run: async () => {
+-          const { ticket } = await control<{ ticket: string }>('workspace.download.ticket', { sessionId, path, targetDeviceId })
+-          if (!/^[0-9a-f-]{36}$/u.test(ticket)) throw new Error(t('downloadRemoteOriginalFailed'))
+-          const a = document.createElement('a')
+-          a.href = new URL(`ds-harness-remote/workspace.download/${ticket}`, document.baseURI).href
+-          a.download = ''
+-          a.referrerPolicy = 'no-referrer'
+-          document.body.append(a)
+-          try {
+-            a.click()
+-          } finally {
+-            a.remove()
+-          }
++      if (!sessionId || !path || current?.backend !== 'harness') return []
++      if (options === undefined) {
++        if (current.mode !== 'remote' || current.connected !== true) return []
++        // Older hosts keep the remote-ticket action as a fallback; current
++        // builds always pass the local file cache.
++        return [{
++          id: 'download-original',
++          label: t('downloadRemoteOriginal'),
++          failureLabel: t('downloadRemoteOriginalFailed'),
++          run: async () => {
++            const targetDeviceId = current.connectedTargetDeviceId
++            if (!targetDeviceId) throw new Error(t('downloadRemoteOriginalFailed'))
++            const { ticket } = await _control<{ ticket: string }>('workspace.download.ticket', { sessionId, path, targetDeviceId })
++            if (!/^[0-9a-f-]{36}$/u.test(ticket)) throw new Error(t('downloadRemoteOriginalFailed'))
++            const a = document.createElement('a')
++            a.href = new URL(`ds-harness-remote/workspace.download/${ticket}`, document.baseURI).href
++            a.download = ''
++            a.referrerPolicy = 'no-referrer'
++            document.body.append(a)
++            try {
++              a.click()
++            } finally {
++              a.remove()
++            }
++          },
++        }]
++      }
++      const { fileCache, getHostKey, getRemote, text, toast } = options
++      const hostKey = getHostKey()
++      const cached = fileCache.peek(hostKey, sessionId, path)
++      const name = fileNameOf(path)
++      const ensure = async (): Promise<Awaited<ReturnType<LiteFileCache['ensure']>>> => {
++        const files = getRemote()?.workspaceFiles
++        if (files === undefined) throw new Error(text('fileCacheFailed'))
++        if (cached === undefined) toast(text('fileQueued'), 'info')
++        const file = await fileCache.ensure(hostKey, sessionId, path, () => files)
++        return file
++      }
++      const run = (mode: 'open' | 'save') => async (): Promise<void> => {
++        try {
++          const file = await ensure()
++          if (mode === 'open') fileCache.open(file)
++          else fileCache.download(file)
++          toast(text('fileCached'), 'success')
++        } catch (error) {
++          const reason = error instanceof Error ? error.message : String(error)
++          toast(`${text('fileCacheFailed')} ${reason}`.trim(), 'error')
++          throw error
++        }
++      }
++      return [
++        {
++          id: 'open-local-cache',
++          label: cached === undefined ? text('openAndCache') : `${text('openCached')} · ${name}`,
++          failureLabel: text('fileCacheFailed'),
++          run: run('open'),
++        },
++        {
++          id: 'save-local-cache',
++          label: cached === undefined ? text('saveAndCache') : `${text('saveCached')} · ${name}`,
++          failureLabel: text('fileCacheFailed'),
++          run: run('save'),
+         },
+-      }]
++      ]
+     },
+   }))
+   return () => { for (const dispose of disposers) dispose() }
+diff --git a/packages/plugin/src/client/workspaces.ts b/packages/plugin/src/client/workspaces.ts
+index aa46b80..6b20bbe 100644
+--- a/packages/plugin/src/client/workspaces.ts
++++ b/packages/plugin/src/client/workspaces.ts
+@@ -97,6 +97,7 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
+     portal?: PortalRenderer
+     t: Translate
+     openSettings?: () => void
++    openLite?: () => void
+     pluginNavigation?: {
+       available: () => boolean
+       subscribe: (listener: () => void) => () => void
+@@ -1532,6 +1533,12 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
+               React.createElement('i', { 'aria-hidden': true }),
+               selectedHostStatus.label) : null),
+           React.createElement('div', { className: 'dshRemotePageActions' },
++            props.openLite === undefined ? null : React.createElement('button', {
++              type: 'button',
++              className: 'dshRemotePageLite',
++              title: t('openLite'),
++              onClick: () => { setOpen(false); props.openLite?.() },
++            }, React.createElement('span', { 'aria-hidden': true }, '▦'), t('openLite')),
+             selectedHost === undefined ? null : React.createElement('button', {
+               type: 'button',
+               className: 'dshRemotePageBack',
